@@ -1,0 +1,78 @@
+[package]
+name = "vansh"
+version = "${file:VERSION}"
+description = "vansh — the AGNOS voice shell. This version is the closed talk loop without a microphone: it makes a sound, recognises it with a small network it trains at startup, and speaks a reply through shabda and svara."
+license = "GPL-3.0-only"
+repository = "https://github.com/MacCracken/vansh"
+language = "cyrius"
+cyrius = "6.7.24"
+
+[build]
+entry = "src/main.cyr"
+output = "build/vansh"
+
+# stdlib: vansh's own needs plus the leaves the libraries below read. vani (playback) is a stdlib leaf, not a git
+# dependency: the toolchain bundles it, and a [deps.vani] tag beside the leaf would be ignored.
+[deps]
+stdlib = [
+    "string", "fmt", "alloc", "vec", "str", "syscalls", "io", "args", "tagged", "result", "math", "ganita", "simd",
+    "slice", "fnptr", "callback", "atomic", "thread", "sakshi", "hashmap", "bayan", "mmap", "unicode", "freelist",
+    "chrono", "float_text", "yukti", "vani",
+]
+
+# The ear: rosnet's convolution and linear layers, on tyche's random stream; hisab's FFT feeds it.
+[deps.tyche]
+git = "https://github.com/MacCracken/tyche.git"
+tag = "1.2.3"
+modules = ["dist/tyche.cyr"]
+
+[deps.rosnet]
+git = "https://github.com/MacCracken/rosnet.git"
+tag = "1.4.2"
+modules = ["dist/rosnet.cyr"]
+
+[deps.hisab]
+git = "https://github.com/MacCracken/hisab.git"
+tag = "3.6.0"
+modules = ["dist/hisab.cyr"]
+
+# The voice: shabda turns text into phonemes and svara renders them. shabda's manifest marks shabdakosh, its
+# dictionary, optional, so a consumer declares it.
+[deps.goonj]
+git = "https://github.com/MacCracken/goonj.git"
+tag = "2.3.2"
+modules = ["dist/goonj.cyr"]
+
+[deps.naad]
+git = "https://github.com/MacCracken/naad.git"
+tag = "2.3.5"
+modules = ["dist/naad.cyr"]
+
+[deps.svara]
+git = "https://github.com/MacCracken/svara.git"
+tag = "3.14.0"
+modules = ["dist/svara.cyr"]
+
+[deps.varna]
+git = "https://github.com/MacCracken/varna.git"
+tag = "2.6.0"
+modules = ["dist/varna.cyr"]
+
+[deps.shabdakosh]
+git = "https://github.com/MacCracken/shabdakosh.git"
+tag = "3.2.0"
+modules = ["dist/shabdakosh.cyr"]
+
+[deps.shabda]
+git = "https://github.com/MacCracken/shabda.git"
+tag = "3.2.0"
+modules = ["dist/shabda.cyr"]
+
+# The command line.
+[deps.cmdit]
+git = "https://github.com/MacCracken/cmdit.git"
+tag = "1.5.1"
+modules = ["dist/cmdit.cyr"]
+
+[test]
+stdlib = ["assert", "bench"]

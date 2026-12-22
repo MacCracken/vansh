@@ -1,0 +1,218 @@
+# voice.tcyr — the replies, the speech and the tape: src/reply.cyr, src/voice.cyr, src/tape.cyr.
+
+include "lib/assert.cyr"
+include "lib/tyche.cyr"
+include "lib/hisab.cyr"
+include "lib/goonj.cyr"
+include "lib/naad.cyr"
+include "lib/svara.cyr"
+include "lib/varna.cyr"
+include "lib/shabdakosh.cyr"
+include "lib/shabda.cyr"
+include "src/sound.cyr"
+include "src/reply.cyr"
+include "src/tape.cyr"
+include "src/voice.cyr"
+
+# Each reply's phonemes, pauses left out, in svara's numbering.
+# dh a t / s au n d / w a z / r ai z i ng
+var spoken_rising: i64[15] = { 33, 7, 22, 28, 16, 36, 23, 44, 10, 29, 43, 15, 29, 8, 37 };
+# dh a t / s au n d / w a z / f o l i ng
+var spoken_falling: i64[15] = { 33, 7, 22, 28, 16, 36, 23, 44, 10, 29, 26, 6, 42, 8, 37 };
+# dh a t / w a z / t oo / t ou n z
+var spoken_two: i64[12] = { 33, 7, 22, 44, 10, 29, 22, 4, 22, 19, 36, 29 };
+# dh a t / w a z / uh / s t e d ee / h u m
+var spoken_hum: i64[15] = { 33, 7, 22, 44, 10, 29, 5, 28, 22, 11, 23, 14, 34, 12, 35 };
+
+# Two frames of 16-bit stereo at 48 kHz, (0.5, 0.5) and (-0.25, -0.25), as Python's wave module writes them.
+var python_wav: u8[52] = { 82, 73, 70, 70, 44, 0, 0, 0, 87, 65, 86, 69, 102, 109, 116, 32, 16, 0, 0, 0, 1, 0, 2, 0,
+    128, 187, 0, 0, 0, 238, 2, 0, 4, 0, 16, 0, 100, 97, 116, 97, 8, 0, 0, 0, 0, 64, 0, 64, 0, 224, 0, 224 };
+
+# The phonemes of `text` with the pauses left out, into out[0..room). Returns how many there are.
+fn phonemes(text, out, room): i64 {
+    var events = 0;
+    var err = shabda_convert(_vansh_english, text, &events);
+    if (shabda_is_err(err) == 1) { return 0 - 1; }
+    var n = 0;
+    var i = 0;
+    while (i < vec_len(events)) {
+        var p = SvPhonemeEvent_phoneme(vec_get(events, i));
+        if (p != SVARA_PH_SILENCE) {
+            if (n < room) { store64(out + n * 8, p); }
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+# 1 when `text` is spoken as the n phonemes at want.
+fn spoken_as(text, want, n): i64 {
+    var got: i64[32];
+    if (phonemes(text, &got, 32) != n) { return 0; }
+    return memeq(&got, want, n * 8);
+}
+
+# The left channel of frame `at`, signed.
+fn left(t: *VanshTape, at): i64 {
+    var v = load16(vansh_tape_at(t, at));
+    if (v > 32767) { v = v - 65536; }
+    return v;
+}
+
+fn right(t: *VanshTape, at): i64 {
+    var v = load16(vansh_tape_at(t, at) + 2);
+    if (v > 32767) { v = v - 65536; }
+    return v;
+}
+
+fn test_replies(): i64 {
+    test_group("replies");
+    assert_eq(vansh_voice_init(), 0, "the dictionary and the voice load");
+    assert_eq(spoken_as(vansh_reply(VANSH_SOUND_RISING), &spoken_rising, 15), 1, "rising: that sound was rising");
+    assert_eq(spoken_as(vansh_reply(VANSH_SOUND_FALLING), &spoken_falling, 15), 1, "falling: that sound was falling");
+    assert_eq(spoken_as(vansh_reply(VANSH_SOUND_TWO), &spoken_two, 12), 1, "two tones: that was two tones");
+    assert_eq(spoken_as(vansh_reply(VANSH_SOUND_HUM), &spoken_hum, 15), 1, "hum: that was a steady hum");
+    assert_eq(spoken_as(vansh_reply(VANSH_SOUND_RISING), &spoken_falling, 15), 0, "one reply is not taken for another");
+    assert_eq(vansh_reply(VANSH_SOUND_COUNT), 0, "a number past the sounds has no reply");
+    assert_eq(vansh_reply(0 - 1), 0, "nor has a negative one");
+    return 0;
+}
+
+fn test_speech(): i64 {
+    test_group("speech");
+    var kind = 0;
+    while (kind < VANSH_SOUND_COUNT) {
+        var why = 1;
+        var s = vansh_say(vansh_reply(kind), &why);
+        assert(s != 0 && why == 0, "the reply is spoken");
+        if (s != 0) {
+            var n = vec_len(s);
+            var same = 0;
+            shabda_speak(_vansh_english, vansh_reply(kind), _vansh_person, 48000.0, &same);
+            assert_eq(n, vec_len(same), "...at the tape's 48 kHz");
+            assert(n > VANSH_VOICE_RATE / 2 && n < VANSH_VOICE_RATE * 2, "...in half a second to two");
+            var peak: f64 = vansh_peak(s);
+            assert(peak > 0.02 && peak <= 1.0, "...loud enough to scale and within full scale");
+        }
+        kind = kind + 1;
+    }
+    var reason = 0;
+    assert_eq(vansh_say("", &reason), 0, "no words, no speech");
+    assert_eq(shabda_is_err(reason), 1, "...and shabda's reason is passed on");
+    return 0;
+}
+
+fn test_samples(): i64 {
+    test_group("16-bit samples");
+    assert_eq(vansh_pcm16(0.0), 0, "0");
+    assert_eq(vansh_pcm16(1.0), 32767, "full scale up");
+    assert_eq(vansh_pcm16(-1.0), 0 - 32767, "full scale down");
+    assert_eq(vansh_pcm16(7.5), 32767, "above full scale is held there");
+    assert_eq(vansh_pcm16(-7.5), 0 - 32767, "below it too");
+    assert_eq(vansh_pcm16(0.5), 16384, "16383.5 rounds away from 0");
+    assert_eq(vansh_pcm16(-0.5), 0 - 16384, "the same below 0");
+    assert_eq(vansh_pcm16(0.00001), 0, "a third of a step is 0");
+    var nan: f64 = 0x7FF8000000000000;
+    var inf: f64 = 0x7FF0000000000000;
+    assert_eq(vansh_pcm16(nan), 0, "not a number is silence");
+    assert_eq(vansh_pcm16(inf), 32767, "infinity is full scale");
+    return 0;
+}
+
+fn test_tape(): i64 {
+    test_group("tape");
+    assert_eq(VANSH_RESAMPLE * VANSH_CLIP_RATE, VANSH_VOICE_RATE, "six frames for each clip sample");
+    var t: *VanshTape = vansh_tape_new();
+    var wave = alloc(VANSH_CLIP_LEN * 8);
+    var i = 0;
+    while (i < VANSH_CLIP_LEN) {
+        var ramp: f64 = f64_from(i) / f64_from(VANSH_CLIP_LEN);
+        store64(wave + i * 8, ramp);
+        i = i + 1;
+    }
+    assert_eq(vansh_tape_silence(t, 10), 0, "silence goes on");
+    assert_eq(t.frames, 10, "...as many frames as asked for");
+    assert_eq(vansh_tape_clip(t, wave), 0, "a clip goes on");
+    assert_eq(t.frames, 10 + VANSH_CLIP_LEN * 6, "...at six frames a sample");
+    assert_eq(left(t, 5), 0, "the silence is silent");
+    # A tenth of the ramp: sample 1000 is 1000 / 2176, and three frames on is halfway to sample 1001.
+    assert_eq(left(t, 10 + 6000), 1506, "a clip sample is a tenth of its level");
+    assert_eq(right(t, 10 + 6000), 1506, "both channels are the same");
+    assert_eq(left(t, 10), 0, "a clip of silence at its start stays silent there");
+    assert_eq(left(t, t.frames - 1), 0, "...and ends in it");
+    assert(left(t, t.frames - 121) > 1500 && left(t, t.frames - 121) < 1700, "...halfway down 2.5 ms before");
+
+    # All at full level but sample 1000, which is 0. A tenth of full scale is 3277.
+    i = 0;
+    while (i < VANSH_CLIP_LEN) { store64(wave + i * 8, 1.0); i = i + 1; }
+    store64(wave + 1000 * 8, 0.0);
+    var flat = t.frames;
+    vansh_tape_clip(t, wave);
+    assert_eq(left(t, flat), 0, "a clip loud from its first sample still starts from silence");
+    assert_eq(left(t, flat + 120), 1638, "...is halfway up 2.5 ms on");
+    assert_eq(left(t, flat + 240), 3277, "...and all the way after 5");
+    assert_eq(left(t, flat + 5999), 546, "between two samples is a straight line: a sixth of the way from 0");
+    assert_eq(left(t, flat + 6000), 0, "...at 0");
+    assert_eq(left(t, flat + 6001), 546, "...a sixth of the way up");
+    assert_eq(left(t, flat + 6002), 1092, "...a third");
+    assert_eq(left(t, flat + 6003), 1638, "...and half");
+
+    var loud = vec_new();
+    vec_push(loud, 0.05);
+    vec_push(loud, -0.1);
+    vec_push(loud, 0.025);
+    var at = t.frames;
+    assert_eq(vansh_tape_speech(t, loud), 0, "speech goes on");
+    assert_eq(left(t, at), 8192, "speech is raised to half of full scale at its loudest");
+    assert_eq(left(t, at + 1), 0 - 16384, "...which this sample is");
+    assert_eq(left(t, at + 2), 4096, "...with its shape kept");
+    var quiet = vec_new();
+    vec_push(quiet, 0.0);
+    assert_eq(vansh_tape_speech(t, quiet), 0, "silent speech goes on");
+    assert_eq(left(t, t.frames - 1), 0, "...and stays silent");
+
+    # Past the first allocation: the tape grows and keeps what it holds.
+    var room = t.room;
+    assert_eq(vansh_tape_silence(t, room), 0, "the tape grows");
+    assert(t.room > room, "...to a larger allocation");
+    assert_eq(left(t, 10 + 6000), 1506, "...with the clip still on it");
+    assert_eq(left(t, at + 1), 0 - 16384, "...and the speech");
+    return 0;
+}
+
+fn test_wav(): i64 {
+    test_group("WAV file");
+    var t: *VanshTape = vansh_tape_new();
+    var s = vec_new();
+    vec_push(s, 0.5);
+    vec_push(s, -0.25);
+    vansh_tape_speech(t, s);
+    var path = "build/test-tape.wav";
+    assert_eq(vansh_tape_save(t, path), 0, "the tape is written");
+    var len = 0;
+    var got = file_read_whole(path, &len);
+    assert_eq(len, 52, "a 44-byte header and two frames");
+    assert(got != 0 && len == 52 && memeq(got, &python_wav, 52) == 1, "...byte for byte as Python writes them");
+    sys_unlink(path);
+    assert(vansh_tape_save(t, "build/no-such-folder/x.wav") < 0, "a path that cannot be written is an error");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_replies();
+    test_speech();
+    test_samples();
+    test_tape();
+    test_wav();
+    return assert_summary();
+}
+
+fn _entry(): i64 {
+    var failed = main();
+    if (failed > 0) { failed = 1; }
+    sys_exit_group(failed);
+    return 0;
+}
+_entry();

@@ -1,0 +1,160 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_call:
+
+# Least privilege: no job needs to write.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Cyrius toolchain
+        # The version is the pin in cyrius.cyml; the installer picks the runner's architecture.
+        run: |
+          set -e
+          CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
+          echo "Installing Cyrius $CYRIUS_VERSION on $(uname -sm)"
+          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
+            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
+
+      - name: Resolve dependencies
+        # --locked first: cyrius.lock must be exactly what cyrius.cyml resolves to.
+        run: |
+          cyrius deps --locked
+          cyrius deps
+
+      - name: Format, lint, vet, docs
+        run: |
+          for f in src/*.cyr tests/*.*cyr; do
+            cyrius fmt "$f" --check > /dev/null 2>&1 || { echo "needs fmt: $f"; exit 1; }
+            out=$(cyrius lint "$f" 2>&1 || true)
+            if echo "$out" | grep -qE '^[[:space:]]*warn '; then echo "$out"; exit 1; fi
+          done
+          cyrius vet src/main.cyr
+          cyrius doc --check src/*.cyr
+
+      - name: Build
+        run: |
+          mkdir -p build
+          CYRIUS_DCE=1 cyrius build src/main.cyr build/vansh
+
+      - name: Test
+        run: |
+          cyrius test > build/test.out 2>&1 || { cat build/test.out; exit 1; }
+          cat build/test.out
+          # The suite's wrong ear: the report must show what was heard, not what was made.
+          grep -q 'made hum *heard falling' build/test.out
+          cyrius fuzz tests/hostile.fcyr
+          cyrius bench tests/vansh.bcyr
+
+      - name: Run the program
+        # Its options, the conversation, the WAV file and the exit statuses. Nothing is played: tests/speaker.tcyr has
+        # choosing an output and playing on it, with pretend cards.
+        run: |
+          sh tests/cli.sh build/vansh
+          # A runner has no sound card. Without --mute that is an error, not silence.
+          status=0
+          said=$(./build/vansh --sound hum 2>&1) || status=$?
+          echo "$said"
+          [ "$status" = 1 ] && echo "$said" | grep -q 'vansh: cannot play: '
+
+  bounds:
+    name: Test (bounds-checked)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Cyrius toolchain
+        # The version is the pin in cyrius.cyml; the installer picks the runner's architecture.
+        run: |
+          set -e
+          CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
+          echo "Installing Cyrius $CYRIUS_VERSION on $(uname -sm)"
+          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
+            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
+
+      - name: Resolve dependencies
+        # --locked first: cyrius.lock must be exactly what cyrius.cyml resolves to.
+        run: |
+          cyrius deps --locked
+          cyrius deps
+
+      - name: Test (--bounds)
+        run: |
+          mkdir -p build
+          for f in tests/*.tcyr; do cyrius test --bounds "$f" || exit 1; done
+
+  aarch64:
+    name: Build & Test (aarch64 Linux)
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Cyrius toolchain
+        # The version is the pin in cyrius.cyml; the installer picks the runner's architecture.
+        run: |
+          set -e
+          CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
+          echo "Installing Cyrius $CYRIUS_VERSION on $(uname -sm)"
+          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
+            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
+
+      - name: Resolve dependencies
+        # --locked first: cyrius.lock must be exactly what cyrius.cyml resolves to.
+        run: |
+          cyrius deps --locked
+          cyrius deps
+
+      - name: Build
+        run: |
+          mkdir -p build
+          CYRIUS_DCE=1 cyrius build src/main.cyr build/vansh
+
+      - name: Test
+        run: cyrius test
+
+      - name: Run the program
+        # Its options, the conversation, the WAV file and the exit statuses. Nothing is played: tests/speaker.tcyr has
+        # choosing an output and playing on it, with pretend cards.
+        run: |
+          sh tests/cli.sh build/vansh
+          # A runner has no sound card. Without --mute that is an error, not silence.
+          status=0
+          said=$(./build/vansh --sound hum 2>&1) || status=$?
+          echo "$said"
+          [ "$status" = 1 ] && echo "$said" | grep -q 'vansh: cannot play: '
+
+  docs:
+    name: Documentation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: The version has a changelog entry
+        run: |
+          VERSION=$(tr -d '[:space:]' < VERSION)
+          grep -q "^## \[$VERSION\]" CHANGELOG.md || { echo "FAIL: $VERSION is not in CHANGELOG.md"; exit 1; }

@@ -1,0 +1,299 @@
+# ear.tcyr — the sounds, the features and the network: src/sound.cyr, src/features.cyr, src/ear.cyr.
+
+include "lib/assert.cyr"
+include "lib/tyche.cyr"
+include "lib/rosnet.cyr"
+include "lib/hisab.cyr"
+include "src/sound.cyr"
+include "src/features.cyr"
+include "src/ear.cyr"
+
+# 1 when |got - want| <= slack; 0 for a NaN.
+fn near(got: f64, want: f64, slack: f64): i64 {
+    var gap: f64 = got - want;
+    if (gap < 0.0) { gap = 0.0 - gap; }
+    if (gap <= slack) { return 1; }
+    return 0;
+}
+
+# How often the wave changes sign over samples [from, to): twice its frequency times the span.
+fn crossings(wave, from, to): i64 {
+    var n = 0;
+    var i = from + 1;
+    while (i < to) {
+        var a: f64 = load64(wave + (i - 1) * 8);
+        var b: f64 = load64(wave + i * 8);
+        if (a < 0.0 && b >= 0.0) { n = n + 1; }
+        if (a >= 0.0 && b < 0.0) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+# Largest |sample| over [from, to).
+fn loudest(wave, from, to): f64 {
+    var top: f64 = 0.0;
+    var i = from;
+    while (i < to) {
+        var x: f64 = load64(wave + i * 8);
+        if (x < 0.0) { x = 0.0 - x; }
+        if (x > top) { top = x; }
+        i = i + 1;
+    }
+    return top;
+}
+
+# 1 when the level of `wave` is between 0.6 and 1.4. (A hum's harmonics never peak together: it is the quietest.)
+fn level_right(wave): i64 {
+    var top: f64 = loudest(wave, 0, VANSH_CLIP_LEN);
+    if (top < 0.6 || top > 1.4) { return 0; }
+    return 1;
+}
+
+# 1 when samples from..to of `wave` cross zero as often as a tone between `low` and `high` Hz does. The slack is for
+# the ends and for what the noise adds.
+fn pitch_right(wave, from, to, low, high): i64 {
+    var n = crossings(wave, from, to);
+    if (n < 2 * low * (to - from) / VANSH_CLIP_RATE - 4) { return 0; }
+    if (n > 2 * high * (to - from) / VANSH_CLIP_RATE + 12) { return 0; }
+    return 1;
+}
+
+fn test_pitch(): i64 {
+    test_group("pitch");
+    var wave = t_alloc(VANSH_CLIP_LEN);
+    # A tone crosses zero twice a cycle, and a clip is 0.272 s.
+    _vansh_slide(wave, 1000.0, 1000.0, 1.0, 0.0);
+    var n = crossings(wave, 0, VANSH_CLIP_LEN);
+    assert(n >= 542 && n <= 546, "1000 Hz is 1000 Hz");
+    _vansh_slide(wave, 500.0, 1500.0, 1.0, 0.0);
+    n = crossings(wave, 0, VANSH_CLIP_LEN);
+    assert(n >= 542 && n <= 546, "a slide from 500 to 1500 Hz averages 1000");
+    n = crossings(wave, 0, VANSH_CLIP_LEN / 2);
+    assert(n >= 202 && n <= 206, "...and 750 over its first half");
+    _vansh_two_tones(wave, 500.0, 1500.0, 1.0, 0.0);
+    n = crossings(wave, 0, 979);
+    assert(n >= 120 && n <= 124, "the first of two tones is the one asked for");
+    n = crossings(wave, 1196, VANSH_CLIP_LEN);
+    assert(n >= 365 && n <= 369, "...and so is the second");
+    _vansh_hum(wave, 300.0, 1.0, 0.0);
+    n = crossings(wave, 0, VANSH_CLIP_LEN);
+    assert(n >= 161 && n <= 165, "a hum's harmonics leave its pitch alone");
+    return 0;
+}
+
+fn test_sounds(): i64 {
+    test_group("sounds");
+    var wave = t_alloc(VANSH_CLIP_LEN);
+    var other = t_alloc(VANSH_CLIP_LEN);
+    var q = VANSH_CLIP_LEN / 4;
+    var bad_rise = 0;
+    var bad_fall = 0;
+    var bad_two = 0;
+    var bad_gap = 0;
+    var bad_hum = 0;
+    var bad_level = 0;
+    var bad_pitch = 0;
+    rng_seed(11);
+    var i = 0;
+    while (i < 50) {
+        # A quarter clip is 68 ms: 250 Hz crosses zero 34 times in it and 2100 Hz 285 times.
+        vansh_sound_make(VANSH_SOUND_RISING, wave);
+        if (crossings(wave, 3 * q, 4 * q) < crossings(wave, 0, q) + 60) { bad_rise = bad_rise + 1; }
+        if (level_right(wave) == 0) { bad_level = bad_level + 1; }
+        if (pitch_right(wave, 0, VANSH_CLIP_LEN, 875, 1275) == 0) { bad_pitch = bad_pitch + 1; }
+        vansh_sound_make(VANSH_SOUND_FALLING, wave);
+        if (crossings(wave, 0, q) < crossings(wave, 3 * q, 4 * q) + 60) { bad_fall = bad_fall + 1; }
+        if (level_right(wave) == 0) { bad_level = bad_level + 1; }
+        if (pitch_right(wave, 0, VANSH_CLIP_LEN, 875, 1275) == 0) { bad_pitch = bad_pitch + 1; }
+        vansh_sound_make(VANSH_SOUND_TWO, wave);
+        if (crossings(wave, 3 * q, 4 * q) < crossings(wave, 0, q) + 60) { bad_two = bad_two + 1; }
+        if (level_right(wave) == 0) { bad_level = bad_level + 1; }
+        if (pitch_right(wave, 0, 979, 300, 600) == 0) { bad_pitch = bad_pitch + 1; }
+        if (pitch_right(wave, 1196, VANSH_CLIP_LEN, 1200, 2000) == 0) { bad_pitch = bad_pitch + 1; }
+        var gap: f64 = loudest(wave, 980, 1195);
+        if (gap < 0.05 || gap > 0.35) { bad_gap = bad_gap + 1; }             # noise only, sigma 0.05
+        vansh_sound_make(VANSH_SOUND_HUM, wave);
+        var early = crossings(wave, 0, 2 * q);
+        var late = crossings(wave, 2 * q, 4 * q);
+        if (early > late + 14 || late > early + 14) { bad_hum = bad_hum + 1; }
+        if (level_right(wave) == 0) { bad_level = bad_level + 1; }
+        if (pitch_right(wave, 0, VANSH_CLIP_LEN, 200, 400) == 0) { bad_pitch = bad_pitch + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad_rise, 0, "a rising clip ends higher than it starts, 50 of 50");
+    assert_eq(bad_fall, 0, "a falling clip ends lower than it starts, 50 of 50");
+    assert_eq(bad_two, 0, "the second of two tones is the higher, 50 of 50");
+    assert_eq(bad_gap, 0, "there is noise and nothing else between two tones, 50 of 50");
+    assert_eq(bad_hum, 0, "a hum keeps its pitch, 50 of 50");
+    assert_eq(bad_level, 0, "every clip has a level between 0.6 and 1.4, 200 of 200");
+    assert_eq(bad_pitch, 0, "...and pitches in the range src/sound.cyr gives");
+
+    rng_seed(5);
+    vansh_sound_make(VANSH_SOUND_HUM, wave);
+    vansh_sound_make(VANSH_SOUND_HUM, other);
+    assert(memeq(wave, other, VANSH_CLIP_LEN * 8) == 0, "two clips of one sound differ");
+    rng_seed(5);
+    vansh_sound_make(VANSH_SOUND_HUM, other);
+    assert_eq(memeq(wave, other, VANSH_CLIP_LEN * 8), 1, "the same seed makes the same clip");
+    assert_eq(vansh_sound_make(VANSH_SOUND_COUNT, other), 0 - 1, "a number past the sounds is refused");
+    assert_eq(vansh_sound_make(0 - 1, other), 0 - 1, "a negative number is refused");
+    assert_eq(memeq(wave, other, VANSH_CLIP_LEN * 8), 1, "...and the wave is left alone");
+    assert_eq(vansh_sound_name(VANSH_SOUND_COUNT), 0, "a number past the sounds has no name");
+    return 0;
+}
+
+fn test_features(): i64 {
+    test_group("features");
+    assert_eq(VANSH_WINDOW + (VANSH_ROWS - 1) * VANSH_HOP, VANSH_CLIP_LEN, "the windows cover the clip exactly");
+    assert_eq(VANSH_ROWS * VANSH_BANDS, VANSH_FEATURES, "the picture's size");
+    # Reference values from numpy: 700 * (exp(linspace(m(100), m(3800), 18)) - 1), m(f) = ln(1 + f / 700).
+    assert(near(vansh_mel_edge(1), 185.5535767489003, 0.000000001) == 1, "mel edge 1");
+    assert(near(vansh_mel_edge(8), 1103.3865368163447, 0.000000001) == 1, "mel edge 8");
+    assert(near(vansh_mel_edge(17), 3800.0, 0.000000001) == 1, "the last mel edge");
+
+    # A tone at a band's centre is loudest in that band, in every window.
+    var wave = t_alloc(VANSH_CLIP_LEN);
+    var picture = t_alloc(VANSH_FEATURES);
+    var misplaced = 0;
+    var b = 0;
+    while (b < VANSH_BANDS) {
+        var step: f64 = vansh_mel_edge(b + 1) * 6.283185307179586 / 8000.0;
+        var i = 0;
+        while (i < VANSH_CLIP_LEN) {
+            store64(wave + i * 8, f64_sin(f64_mul(step, f64_from(i))));
+            i = i + 1;
+        }
+        vansh_features(wave, picture);
+        var row = 0;
+        while (row < VANSH_ROWS) {
+            var best = 0;
+            var c = 1;
+            while (c < VANSH_BANDS) {
+                var here: f64 = load64(picture + (row * VANSH_BANDS + c) * 8);
+                var top: f64 = load64(picture + (row * VANSH_BANDS + best) * 8);
+                if (here > top) { best = c; }
+                c = c + 1;
+            }
+            if (best != b) { misplaced = misplaced + 1; }
+            row = row + 1;
+        }
+        b = b + 1;
+    }
+    assert_eq(misplaced, 0, "a tone at a band's centre peaks in that band, 256 of 256 windows");
+
+    # 0.5 sin(2 pi 1000 i / 8000) + 0.25 cos(2 pi i^2 / 32000), against numpy's FFT and the same filterbank.
+    var k = 0;
+    while (k < VANSH_CLIP_LEN) {
+        var turn: f64 = 6.283185307179586;
+        var a: f64 = f64_sin(turn * f64_from(k % 8) / 8.0);
+        var c2: f64 = f64_cos(turn * f64_from((k * k) % 32000) / 32000.0);
+        var mixed: f64 = 0.5 * a + 0.25 * c2;
+        store64(wave + k * 8, mixed);
+        k = k + 1;
+    }
+    vansh_features(wave, picture);
+    assert(near(load64(picture + 0 * 8), 1.069892530121, 0.000000001) == 1, "window 0, band 0 matches numpy");
+    assert(near(load64(picture + 7 * 8), 3.298063617988, 0.000000001) == 1, "window 0, band 7 matches numpy");
+    assert(near(load64(picture + 50 * 8), 1.216903578228, 0.000000001) == 1, "window 3, band 2 matches numpy");
+    assert(near(load64(picture + 120 * 8), 0.009402318783, 0.000000001) == 1, "window 7, band 8 matches numpy");
+    assert(near(load64(picture + 207 * 8), 0.000246479011, 0.000000001) == 1, "window 12, band 15 matches numpy");
+    assert(near(load64(picture + 245 * 8), 0.158051122686, 0.000000001) == 1, "window 15, band 5 matches numpy");
+
+    # Samples no sound card gives count as the nearest one it could.
+    var other = t_alloc(VANSH_FEATURES);
+    store64(wave + 700 * 8, 0x7FF8000000000000);     # not a number
+    store64(wave + 900 * 8, 0x7FF0000000000000);     # infinity
+    store64(wave + 1100 * 8, 0xFE37E43C8800759C);    # -1e300
+    vansh_features(wave, picture);
+    store64(wave + 700 * 8, 0.0);
+    store64(wave + 900 * 8, 100.0);
+    store64(wave + 1100 * 8, -100.0);
+    vansh_features(wave, other);
+    assert_eq(memeq(picture, other, VANSH_FEATURES * 8), 1, "not a number is silence, and loudness has a limit");
+    return 0;
+}
+
+fn test_network(): i64 {
+    test_group("network");
+    rng_seed(3);
+    var compared = 0;
+    assert_eq(vansh_ear_gradient_errors(&compared), 0, "every gradient matches its finite difference");
+    assert_eq(compared, 189, "...over all 189 parameters of the small network");
+
+    # Equal scores share the probability; a huge score takes it all without overflowing.
+    var x: f64[4];
+    var p: f64[4];
+    x[0] = 2.5; x[1] = 2.5; x[2] = 2.5; x[3] = 2.5;
+    _vansh_softmax(&x, &p, 4);
+    assert(near(p[0], 0.25, 0.000000000001) == 1 && near(p[3], 0.25, 0.000000000001) == 1,
+      "equal scores: a quarter each");
+    x[1] = 5000.0;
+    _vansh_softmax(&x, &p, 4);
+    assert(near(p[1], 1.0, 0.000000000001) == 1 && near(p[0], 0.0, 0.000000000001) == 1, "a score of 5000: all of it");
+
+    var e: *VanshEar = vansh_ear_new(4, 1, 1, 2, 1);
+    # The loss of a network that gives both of two sounds one half is ln 2.
+    store64(e.probs, 0.5);
+    store64(e.probs + 8, 0.5);
+    var label = 1;
+    assert(near(_vansh_ear_loss(e, &label, 1), 0.6931471805599453, 0.000000000001) == 1, "loss of an even guess: ln 2");
+    store64(e.probs, 1.0);
+    store64(e.probs + 8, 0.0);
+    assert(f64_is_finite(_vansh_ear_loss(e, &label, 1)) == 1, "the loss of a probability of 0 is finite");
+
+    # With the same gradient every time Adam moves a weight by its rate at every step, whatever the gradient's size, so
+    # ten steps are 0.04. That needs the step count to advance.
+    var before: f64 = load64(e.params);
+    var step = 0;
+    while (step < 10) {
+        t_zero(e.grads, e.count);
+        store64(e.grads, 0.01);
+        _vansh_ear_update(e);
+        step = step + 1;
+    }
+    var after: f64 = load64(e.params);
+    assert_eq(e.steps, 10, "ten updates are counted");
+    assert(near(before - after, 0.04, 0.000001) == 1, "ten equal gradients move a weight by ten steps of 0.004");
+    t_zero(e.grads, e.count);
+    store64(e.grads, 3.0);
+    store64(e.grads + 8, 4.0);
+    _vansh_ear_update(e);
+    assert(near(load64(e.grads), 0.6, 0.000000000001) == 1 && near(load64(e.grads + 8), 0.8, 0.000000000001) == 1,
+      "a gradient of length 5 is scaled to length 1");
+    return 0;
+}
+
+fn test_learning(): i64 {
+    test_group("learning");
+    rng_seed(7);
+    var e: *VanshEar = vansh_ear_default();
+    assert_eq(e.count, 5348, "the network has attn11's 5,348 parameters");
+    assert(vansh_ear_score(e, 100) < 60, "before its lesson it names under 60 of 100 clips");
+    assert_eq(vansh_ear_train(e, VANSH_LESSON_STEPS), 0, "the lesson runs");
+    assert_eq(e.steps, VANSH_LESSON_STEPS, "...for all its steps");
+    assert(vansh_ear_score(e, 200) >= 195, "after it, at least 195 of 200 new clips");
+
+    # A weight that is not a number is noticed, not trained on.
+    store64(e.params + e.b3 * 8, 0x7FF8000000000000);
+    assert_eq(vansh_ear_train(e, 1), 0 - 1, "a lesson that stops being a number says so");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_pitch();
+    test_sounds();
+    test_features();
+    test_network();
+    test_learning();
+    return assert_summary();
+}
+
+fn _entry(): i64 {
+    var failed = main();
+    if (failed > 0) { failed = 1; }
+    sys_exit_group(failed);
+    return 0;
+}
+_entry();

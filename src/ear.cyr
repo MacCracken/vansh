@@ -1,0 +1,336 @@
+# ear.cyr — the network that names a sound, and its training.
+#
+# A clip's 16 x 16 features go through two small convolutions and one linear layer to a score per sound:
+#   3x3 convolution (1 to c1 channels), ReLU, 3x3 convolution with stride 2 (c1 to c2), ReLU, linear, softmax
+# The layers are rosnet's. The network follows attn11's hearing lane, with ReLU where that has GELU: it needs
+# no further library and trains to the same accuracy here.
+#
+# It is trained when vansh starts, on clips it makes as it goes, so there is no weight file. The backward pass is
+# written out by hand; vansh_ear_gradient_errors checks it against finite differences, and the test suite runs that.
+
+enum VanshLesson {
+    VANSH_LESSON_STEPS = 48;    # training steps at startup: 1,536 clips
+}
+
+enum VanshNet {
+    VANSH_NET_C1    = 8;        # channels after the first convolution
+    VANSH_NET_C2    = 16;       # channels after the second
+    VANSH_NET_BATCH = 32;       # clips per training step
+}
+
+# A network with its gradients, Adam moments and scratch. All pointers are to f64 arrays. Pass it as *VanshEar: a
+# parameter typed VanshEar is a copy, and a training step's count would be lost with it.
+struct VanshEar {
+    side: i64;                  # the feature picture is side x side; even
+    c1: i64;
+    c2: i64;
+    flat: i64;                  # inputs to the linear layer: c2 * (side / 2)^2
+    classes: i64;
+    count: i64;                 # parameters
+    params: i64;                # one block: w1, b1, w2, b2, w3, b3
+    grads: i64;                 # laid out as params
+    mean: i64;                  # Adam's first moment
+    square: i64;                # Adam's second moment
+    steps: i64;                 # Adam steps taken
+    b1: i64;                    # where each part starts in the block, in f64s (w1 starts at 0)
+    w2: i64;
+    b2: i64;
+    w3: i64;
+    b3: i64;
+    batch: i64;                 # clips the scratch below holds
+    h1: i64;                    # first convolution's output, after its ReLU
+    h2: i64;                    # second convolution's
+    logits: i64;
+    probs: i64;
+    d_logits: i64;              # loss gradients with respect to the three above
+    d_h2: i64;
+    d_h1: i64;
+}
+
+fn _vansh_ear_alloc(): *VanshEar { return alloc(sizeof(VanshEar)); }
+
+# A new network for `side` x `side` pictures and `classes` sounds, with room for `batch` clips at a time. Its weights
+# are drawn from tyche's stream (sigma 0.1), biases start at 0. 0 if the record cannot be allocated; running out of
+# memory for the arrays ends the program (t_alloc).
+fn vansh_ear_new(side, c1, c2, classes, batch): *VanshEar {
+    var e: *VanshEar = _vansh_ear_alloc();
+    if (e == 0) { return 0; }
+    e.side = side;
+    e.c1 = c1;
+    e.c2 = c2;
+    e.flat = c2 * (side / 2) * (side / 2);
+    e.classes = classes;
+    e.b1 = c1 * 9;
+    e.w2 = e.b1 + c1;
+    e.b2 = e.w2 + c1 * c2 * 9;
+    e.w3 = e.b2 + c2;
+    e.b3 = e.w3 + e.flat * classes;
+    e.count = e.b3 + classes;
+    e.params = t_alloc(e.count);
+    e.grads = t_alloc(e.count);
+    e.mean = t_alloc(e.count);
+    e.square = t_alloc(e.count);
+    e.steps = 0;
+    t_randn(e.params, c1 * 9, 0.1);
+    t_randn(e.params + e.w2 * 8, c1 * c2 * 9, 0.1);
+    t_randn(e.params + e.w3 * 8, e.flat * classes, 0.1);
+    e.batch = batch;
+    e.h1 = t_alloc(batch * c1 * side * side);
+    e.h2 = t_alloc(batch * e.flat);
+    e.logits = t_alloc(batch * classes);
+    e.probs = t_alloc(batch * classes);
+    e.d_logits = t_alloc(batch * classes);
+    e.d_h2 = t_alloc(batch * e.flat);
+    e.d_h1 = t_alloc(batch * c1 * side * side);
+    return e;
+}
+
+# The network vansh listens with.
+fn vansh_ear_default(): *VanshEar {
+    return vansh_ear_new(VANSH_ROWS, VANSH_NET_C1, VANSH_NET_C2, VANSH_SOUND_COUNT, VANSH_NET_BATCH);
+}
+
+# y[i] = max(y[i], 0).
+fn _vansh_relu(y, n): i64 {
+    var i = 0;
+    while (i < n) {
+        var v: f64 = load64(y + i * 8);
+        if (v < 0.0) { store64(y + i * 8, 0); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The gradient through a ReLU whose output is y: d[i] is kept where y[i] > 0 and cleared elsewhere.
+fn _vansh_relu_back(y, d, n): i64 {
+    var i = 0;
+    while (i < n) {
+        var v: f64 = load64(y + i * 8);
+        if (v > 0.0) { i = i + 1; continue; }
+        store64(d + i * 8, 0);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Scores for n pictures (n at most the network's batch): e.probs gets a probability per sound for each.
+fn _vansh_ear_forward(e: *VanshEar, pictures, n): i64 {
+    var p = e.params;
+    var s = e.side;
+    conv2d_fwd(pictures, p, p + e.b1 * 8, e.h1, n, 1, s, s, e.c1, 3, 3, 1, 1, 1, 1);
+    _vansh_relu(e.h1, n * e.c1 * s * s);
+    conv2d_fwd(e.h1, p + e.w2 * 8, p + e.b2 * 8, e.h2, n, e.c1, s, s, e.c2, 3, 3, 2, 2, 1, 1);
+    _vansh_relu(e.h2, n * e.flat);
+    linear_fwd(e.h2, p + e.w3 * 8, p + e.b3 * 8, e.logits, n, e.flat, e.classes);
+    var row = 0;
+    while (row < n) {
+        _vansh_softmax(e.logits + row * e.classes * 8, e.probs + row * e.classes * 8, e.classes);
+        row = row + 1;
+    }
+    return 0;
+}
+
+# out = exp(x) / sum(exp(x)) over n scores, with the largest subtracted first so no exponential overflows.
+fn _vansh_softmax(x, out, n): i64 {
+    var top: f64 = load64(x);
+    var i = 1;
+    while (i < n) {
+        var v: f64 = load64(x + i * 8);
+        if (v > top) { top = v; }
+        i = i + 1;
+    }
+    var sum: f64 = 0.0;
+    i = 0;
+    while (i < n) {
+        var score: f64 = load64(x + i * 8);
+        var grown: f64 = f64_exp(score - top);
+        store64(out + i * 8, grown);
+        sum = sum + grown;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        var part: f64 = load64(out + i * 8);
+        part = part / sum;
+        store64(out + i * 8, part);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The mean of -ln(probability given to the right sound) over the n pictures last run forward.
+fn _vansh_ear_loss(e: *VanshEar, labels, n): f64 {
+    var total: f64 = 0.0;
+    var row = 0;
+    while (row < n) {
+        var p: f64 = load64(e.probs + (row * e.classes + load64(labels + row * 8)) * 8);
+        # A hopeless score's probability can round to 0, whose logarithm is infinite.
+        if (p < 0.0000000000000001) { p = 0.0000000000000001; }
+        total = total - f64_ln(p);
+        row = row + 1;
+    }
+    return total / f64_from(n);
+}
+
+# The gradient of that loss into e.grads, for the n pictures last run forward.
+fn _vansh_ear_backward(e: *VanshEar, pictures, labels, n): i64 {
+    t_zero(e.grads, e.count);
+    var share: f64 = 1.0 / f64_from(n);
+    var i = 0;
+    while (i < n * e.classes) {
+        var d: f64 = load64(e.probs + i * 8);
+        if (load64(labels + (i / e.classes) * 8) == i % e.classes) { d = d - 1.0; }
+        d = d * share;
+        store64(e.d_logits + i * 8, d);
+        i = i + 1;
+    }
+    var p = e.params;
+    var g = e.grads;
+    var s = e.side;
+    linear_bwd(e.h2, p + e.w3 * 8, e.d_logits, e.d_h2, g + e.w3 * 8, g + e.b3 * 8, n, e.flat, e.classes);
+    _vansh_relu_back(e.h2, e.d_h2, n * e.flat);
+    conv2d_bwd(e.h1, p + e.w2 * 8, e.d_h2, e.d_h1, g + e.w2 * 8, g + e.b2 * 8, n, e.c1, s, s, e.c2, 3, 3, 2, 2, 1, 1);
+    _vansh_relu_back(e.h1, e.d_h1, n * e.c1 * s * s);
+    # dx = 0: the pictures are not trained, so the gradient stops here.
+    conv2d_bwd(pictures, p, e.d_h1, 0, g, g + e.b1 * 8, n, 1, s, s, e.c1, 3, 3, 1, 1, 1, 1);
+    return 0;
+}
+
+# One Adam step at rate 0.004 (betas 0.9 and 0.999, epsilon 1e-8) after scaling the gradient to length 1 if longer.
+fn _vansh_ear_update(e: *VanshEar): i64 {
+    var total: f64 = 0.0;
+    var i = 0;
+    while (i < e.count) {
+        var d: f64 = load64(e.grads + i * 8);
+        total = total + d * d;
+        i = i + 1;
+    }
+    var length: f64 = f64_sqrt(total);
+    if (length > 1.0) { t_scale(e.grads, e.count, f64_div(1.0, length)); }
+    e.steps = e.steps + 1;
+    var fade1: f64 = f64_pow(0.9, f64_from(e.steps));
+    var fade2: f64 = f64_pow(0.999, f64_from(e.steps));
+    var fix1: f64 = 1.0 - fade1;
+    var fix2: f64 = 1.0 - fade2;
+    i = 0;
+    while (i < e.count) {
+        var g: f64 = load64(e.grads + i * 8);
+        var m: f64 = load64(e.mean + i * 8);
+        var v: f64 = load64(e.square + i * 8);
+        var w: f64 = load64(e.params + i * 8);
+        m = 0.9 * m + 0.1 * g;
+        v = 0.999 * v + 0.001 * g * g;
+        store64(e.mean + i * 8, m);
+        store64(e.square + i * 8, v);
+        var spread: f64 = f64_sqrt(v / fix2);
+        w = w - 0.004 * (m / fix1) / (spread + 0.00000001);
+        store64(e.params + i * 8, w);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Fill n pictures and their labels with fresh clips of random sounds; `wave` is scratch for one clip.
+fn _vansh_ear_examples(pictures, labels, wave, n): i64 {
+    var i = 0;
+    while (i < n) {
+        var kind = (rng_u64() >> 1) % VANSH_SOUND_COUNT;
+        store64(labels + i * 8, kind);
+        vansh_sound_make(kind, wave);
+        vansh_features(wave, pictures + i * VANSH_FEATURES * 8);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Train for `steps` steps of e.batch fresh clips each. Returns 0, or -1 if the loss stopped being a number.
+fn vansh_ear_train(e: *VanshEar, steps): i64 {
+    var pictures = t_alloc(e.batch * VANSH_FEATURES);
+    var labels = t_alloc(e.batch);
+    var wave = t_alloc(VANSH_CLIP_LEN);
+    var step = 0;
+    while (step < steps) {
+        _vansh_ear_examples(pictures, labels, wave, e.batch);
+        _vansh_ear_forward(e, pictures, e.batch);
+        if (f64_is_finite(_vansh_ear_loss(e, labels, e.batch)) == 0) { return 0 - 1; }
+        _vansh_ear_backward(e, pictures, labels, e.batch);
+        _vansh_ear_update(e);
+        step = step + 1;
+    }
+    return 0;
+}
+
+# The sound with the highest probability in row `row` of the last forward run.
+fn _vansh_ear_pick(e: *VanshEar, row): i64 {
+    var probs = e.probs + row * e.classes * 8;
+    var best = 0;
+    var i = 1;
+    while (i < e.classes) {
+        var v: f64 = load64(probs + i * 8);
+        var top: f64 = load64(probs + best * 8);
+        if (v > top) { best = i; }
+        i = i + 1;
+    }
+    return best;
+}
+
+# Listen to one clip: returns the sound heard (VANSH_SOUND_*), and its probability (f64) at *sure unless sure is 0.
+fn vansh_ear_hear(e: *VanshEar, wave, sure): i64 {
+    var picture: i64[256];                           # VANSH_FEATURES
+    vansh_features(wave, &picture);
+    _vansh_ear_forward(e, &picture, 1);
+    var kind = _vansh_ear_pick(e, 0);
+    if (sure != 0) { store64(sure, load64(e.probs + kind * 8)); }
+    return kind;
+}
+
+# How many of n fresh clips the ear names correctly.
+fn vansh_ear_score(e: *VanshEar, n): i64 {
+    var wave = t_alloc(VANSH_CLIP_LEN);
+    var right = 0;
+    var i = 0;
+    while (i < n) {
+        var kind = i % VANSH_SOUND_COUNT;            # the same number of each sound
+        vansh_sound_make(kind, wave);
+        if (vansh_ear_hear(e, wave, 0) == kind) { right = right + 1; }
+        i = i + 1;
+    }
+    return right;
+}
+
+# Check the backward pass: for every parameter of a small network, the gradient against (loss(w + h) - loss(w - h)) / 2h
+# on random pictures. Returns how many differ by more than 1e-6, and the number compared at *compared.
+fn vansh_ear_gradient_errors(compared): i64 {
+    var n = 3;
+    var side = 6;
+    var e: *VanshEar = vansh_ear_new(side, 2, 3, VANSH_SOUND_COUNT, n);
+    var pictures = t_alloc(n * side * side);
+    var labels = t_alloc(n);
+    t_randn(pictures, n * side * side, 1.0);
+    var i = 0;
+    while (i < n) { store64(labels + i * 8, (i + 1) % VANSH_SOUND_COUNT); i = i + 1; }
+    _vansh_ear_forward(e, pictures, n);
+    _vansh_ear_backward(e, pictures, labels, n);
+    var h: f64 = 0.00001;
+    var wrong = 0;
+    i = 0;
+    while (i < e.count) {
+        var at = e.params + i * 8;
+        var kept: f64 = load64(at);
+        store64(at, f64_add(kept, h));
+        _vansh_ear_forward(e, pictures, n);
+        var above: f64 = _vansh_ear_loss(e, labels, n);
+        store64(at, f64_sub(kept, h));
+        _vansh_ear_forward(e, pictures, n);
+        var below: f64 = _vansh_ear_loss(e, labels, n);
+        store64(at, kept);
+        var measured: f64 = (above - below) / (2.0 * h);
+        var given: f64 = load64(e.grads + i * 8);
+        var gap: f64 = f64_abs(measured - given);
+        if (gap < 0.000001) { i = i + 1; continue; }   # written so that a NaN counts as wrong
+        wrong = wrong + 1;
+        i = i + 1;
+    }
+    store64(compared, e.count);
+    return wrong;
+}

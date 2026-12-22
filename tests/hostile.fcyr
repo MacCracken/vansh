@@ -1,0 +1,86 @@
+# hostile.fcyr — clips no sound generator would make. The ear must still give a probability, the tape's frame
+# at each sample must be the one the clip calls for (held to 16 bits, silent where it is not a number), and nothing may
+# crash. Between samples the tape is voice.tcyr's to check.
+# vansh reads no files, so its samples are the only outside data it will meet (a microphone's, in a later version).
+# Seeded, so a failure repeats.
+
+include "lib/tyche.cyr"
+include "lib/rosnet.cyr"
+include "lib/hisab.cyr"
+include "src/sound.cyr"
+include "src/features.cyr"
+include "src/ear.cyr"
+include "src/tape.cyr"
+
+# One sample: mostly noise, sometimes 0, subnormal, huge, infinite or not a number.
+fn hostile_sample(mood): i64 {
+    var k = (rng_u64() >> 1) % 64;
+    if (mood == 0) { return 0; }                              # a silent clip
+    if (mood == 1) { return 0x7FF8000000000000; }             # nothing but NaN
+    if (k == 0) { return 0x8000000000000000; }                # -0
+    if (k == 1) { return 1; }                                 # the smallest subnormal
+    if (k == 2) { return 0x7E37E43C8800759C; }                # 1e300
+    if (k == 6) { return 0xFE37E43C8800759C; }                # -1e300
+    if (k == 3 && mood > 4) { return 0x7FF0000000000000; }    # infinity
+    if (k == 4 && mood > 4) { return 0xFFF0000000000000; }
+    if (k == 5 && mood > 6) { return 0x7FF8000000000000; }
+    return rng_normal();
+}
+
+fn finite(bits): i64 {
+    if ((bits & 0x7FF0000000000000) == 0x7FF0000000000000) { return 0; }
+    return 1;
+}
+
+# 1 when the frame at sample i of the clip is right: a tenth of the sample, held to 16 bits. An infinity makes the
+# frames around it not a number, so a sample beside one is passed over.
+fn frame_right(wave, tape: *VanshTape, i): i64 {
+    var got = load16(vansh_tape_at(tape, i * VANSH_RESAMPLE));
+    if (got > 32767) { got = got - 65536; }
+    var bits = load64(wave + i * 8);
+    if (finite(bits) == 0) {
+        if ((bits & 0x000FFFFFFFFFFFFF) != 0 && got != 0) { return 0; }
+        return 1;
+    }
+    if (finite(load64(wave + i * 8 + 8)) == 0) { return 1; }
+    var x: f64 = bits;
+    if (x >= 10.0) { return got == 32767; }
+    if (x <= -10.0) { return got == 0 - 32767; }
+    var off: f64 = f64_from(got) - x * 3276.7;
+    if (off > 1.0 || off < -1.0) { return 0; }
+    return 1;
+}
+
+fn main(): i64 {
+    alloc_init();
+    rng_seed(99);
+    var e: *VanshEar = vansh_ear_default();
+    var wave = t_alloc(VANSH_CLIP_LEN);
+    var tape: *VanshTape = vansh_tape_new();
+    var failed = 0;
+    var round = 0;
+    while (round < 200) {
+        var i = 0;
+        while (i < VANSH_CLIP_LEN) { store64(wave + i * 8, hostile_sample(round % 8)); i = i + 1; }
+        var chance = 0;
+        vansh_ear_hear(e, wave, &chance);
+        var sure: f64 = chance;
+        if (finite(chance) == 0) { failed = failed + 1; }
+        elif (sure < 0.0 || sure > 1.0) { failed = failed + 1; }
+        tape.frames = 0;
+        if (vansh_tape_clip(tape, wave) < 0) { failed = failed + 1; }
+        if (tape.frames != VANSH_CLIP_LEN * VANSH_RESAMPLE) { failed = failed + 1; }
+        i = 40;                                               # past the fade in, and short of the fade out
+        while (i < VANSH_CLIP_LEN - 40) {
+            if (frame_right(wave, tape, i) == 0) { failed = failed + 1; }
+            i = i + 1;
+        }
+        round = round + 1;
+    }
+    if (failed > 0) { print("hostile: failures ", 18); fmt_int(failed); print("\n", 1); return 1; }
+    print("hostile: 200 clips, no failures\n", 32);
+    return 0;
+}
+
+fn _entry(): i64 { var r = main(); sys_exit_group(r); return 0; }
+_entry();

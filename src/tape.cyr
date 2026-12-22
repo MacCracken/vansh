@@ -1,0 +1,149 @@
+# tape.cyr — the conversation as 16-bit stereo sound at 48 kHz, ready for a speaker or a WAV file.
+#
+# The clips are 8 kHz and the speech 48 kHz; both go on one tape at the speech's rate. The 44-byte WAV header is
+# written here: shravan, the audio codec library, would bring its compression library along for it.
+
+enum VanshTapeSize {
+    VANSH_VOICE_RATE = 48000;   # frames per second, in speech and in everything vansh plays
+    VANSH_FRAME      = 4;       # bytes per frame: two 16-bit channels
+    VANSH_WAV_HEAD   = 44;      # bytes in a WAV header
+    VANSH_RESAMPLE   = 6;       # VANSH_VOICE_RATE / VANSH_CLIP_RATE
+    VANSH_FADE       = 240;     # frames a clip takes to fade in, and out (5 ms), so it does not click
+}
+
+struct VanshTape {
+    data: i64;                  # VANSH_WAV_HEAD bytes for the header, then the frames
+    frames: i64;
+    room: i64;                  # frames `data` has space for
+}
+
+fn _vansh_tape_alloc(): *VanshTape { return alloc(sizeof(VanshTape)); }
+
+# An empty tape, or 0 when there is no memory for one.
+fn vansh_tape_new(): *VanshTape {
+    var t: *VanshTape = _vansh_tape_alloc();
+    if (t == 0) { return 0; }
+    t.frames = 0;
+    t.room = VANSH_VOICE_RATE * 4;
+    t.data = alloc(VANSH_WAV_HEAD + t.room * VANSH_FRAME);
+    if (t.data == 0) { return 0; }
+    return t;
+}
+
+# The address of frame `at`.
+fn vansh_tape_at(t: *VanshTape, at): i64 { return t.data + VANSH_WAV_HEAD + at * VANSH_FRAME; }
+
+# Make room for `more` frames. 0, or -1 when there is no memory, with the tape unchanged.
+fn _vansh_tape_reserve(t: *VanshTape, more): i64 {
+    var need = t.frames + more;
+    if (need <= t.room) { return 0; }
+    var room = t.room * 2;
+    if (room < need) { room = need; }
+    var data = alloc(VANSH_WAV_HEAD + room * VANSH_FRAME);
+    if (data == 0) { return 0 - 1; }
+    memcpy(data, t.data, VANSH_WAV_HEAD + t.frames * VANSH_FRAME);
+    t.data = data;
+    t.room = room;
+    return 0;
+}
+
+# A sample as a signed 16-bit number: held within [-1, 1], times 32767, rounded to the nearest. NaN is silence.
+fn vansh_pcm16(x: f64): i64 {
+    if (x >= 1.0) { return 32767; }
+    if (x <= 0.0 - 1.0) { return 0 - 32767; }
+    if (x > 0.0) { return f64_to(x * 32767.0 + 0.5); }
+    if (x < 0.0) { return 0 - f64_to(0.5 - x * 32767.0); }
+    return 0;
+}
+
+# One frame, the same in both channels. The caller has reserved it.
+fn _vansh_tape_put(t: *VanshTape, x: f64): i64 {
+    var v = vansh_pcm16(x);
+    var at = vansh_tape_at(t, t.frames);
+    store16(at, v & 0xFFFF);
+    store16(at + 2, v & 0xFFFF);
+    t.frames = t.frames + 1;
+    return 0;
+}
+
+# Add `frames` of silence. 0, or -1 when there is no memory.
+fn vansh_tape_silence(t: *VanshTape, frames): i64 {
+    if (_vansh_tape_reserve(t, frames) < 0) { return 0 - 1; }
+    var i = 0;
+    while (i < frames) { _vansh_tape_put(t, 0.0); i = i + 1; }
+    return 0;
+}
+
+# Add a clip (VANSH_CLIP_LEN samples at 8 kHz), with straight lines between its samples. A steady tone sounds louder
+# than speech with the same peak, so it goes on at a tenth of its level: about the average power of the speech below.
+# 0, or -1 when there is no memory.
+fn vansh_tape_clip(t: *VanshTape, wave): i64 {
+    var total = VANSH_CLIP_LEN * VANSH_RESAMPLE;
+    if (_vansh_tape_reserve(t, total) < 0) { return 0 - 1; }
+    var i = 0;
+    while (i < total) {
+        var at = i / VANSH_RESAMPLE;
+        var here: f64 = load64(wave + at * 8);
+        var next: f64 = here;
+        if (at + 1 < VANSH_CLIP_LEN) { next = load64(wave + (at + 1) * 8); }
+        var part: f64 = f64_from(i % VANSH_RESAMPLE) / f64_from(VANSH_RESAMPLE);
+        var level: f64 = 0.1;
+        var edge = i;
+        if (total - 1 - i < edge) { edge = total - 1 - i; }
+        if (edge < VANSH_FADE) { level = level * f64_from(edge) / f64_from(VANSH_FADE); }
+        _vansh_tape_put(t, level * (here + (next - here) * part));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The largest |sample| in a vec of f64 samples; a NaN is passed over.
+fn vansh_peak(samples): f64 {
+    var peak: f64 = 0.0;
+    var i = 0;
+    while (i < vec_len(samples)) {
+        var x: f64 = vec_get(samples, i);
+        if (x < 0.0) { x = 0.0 - x; }
+        if (x > peak) { peak = x; }
+        i = i + 1;
+    }
+    return peak;
+}
+
+# Add speech (a vec of f64 samples at VANSH_VOICE_RATE), made as loud as half of full scale at its loudest: svara's
+# sentences peak near a tenth. Silence stays silence. 0, or -1 when there is no memory.
+fn vansh_tape_speech(t: *VanshTape, samples): i64 {
+    var n = vec_len(samples);
+    if (_vansh_tape_reserve(t, n) < 0) { return 0 - 1; }
+    var peak: f64 = vansh_peak(samples);
+    var gain: f64 = 0.0;
+    if (peak > 0.0) { gain = 0.5 / peak; }
+    var i = 0;
+    while (i < n) {
+        var x: f64 = vec_get(samples, i);
+        _vansh_tape_put(t, gain * x);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Write the tape to `path` as a WAV file, replacing what is there. 0, or a negative errno.
+fn vansh_tape_save(t: *VanshTape, path): i64 {
+    var size = t.frames * VANSH_FRAME;
+    var h = t.data;
+    memcpy(h, "RIFF", 4);
+    store32(h + 4, 36 + size);
+    memcpy(h + 8, "WAVEfmt ", 8);
+    store32(h + 16, 16);                             # bytes in this chunk
+    store16(h + 20, 1);                              # plain PCM
+    store16(h + 22, 2);                              # channels
+    store32(h + 24, VANSH_VOICE_RATE);
+    store32(h + 28, VANSH_VOICE_RATE * VANSH_FRAME); # bytes per second
+    store16(h + 32, VANSH_FRAME);
+    store16(h + 34, 16);                             # bits per sample
+    memcpy(h + 36, "data", 4);
+    store32(h + 40, size);
+    var wrote = file_write_all(path, h, VANSH_WAV_HEAD + size);
+    if (wrote < 0) { return wrote; }
+    return 0;
+}

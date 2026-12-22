@@ -1,0 +1,192 @@
+# outputs.cyr — the machine's sound outputs, and which of them somebody could hear.
+#
+# yukti lists the outputs. On Linux the kernel also says what is known about each: a monitor on HDMI or DisplayPort
+# describes the sound it takes (its ELD, under /proc/asound), and a card's mixer has its mute switches. Sound sent to a
+# muted card or an empty port plays without an error and is heard by nobody. agnos has one output and none of this.
+
+# What is known of an output, best first.
+enum VanshOutputState {
+    VANSH_OUTPUT_MONITOR = 0;   # HDMI or DisplayPort, with a monitor that takes sound
+    VANSH_OUTPUT_OPEN    = 1;   # nothing against it; whether anything is plugged in is not known
+    VANSH_OUTPUT_MUTED   = 2;   # its card's playback switches are off
+    VANSH_OUTPUT_EMPTY   = 3;   # HDMI or DisplayPort, with no such monitor, or one whose screen is asleep
+}
+
+struct VanshOutput {
+    card: i64;
+    device: i64;
+    name: i64;                  # what the driver calls it, such as "HDMI 1"
+    monitor: i64;               # the monitor's name, or 0
+    state: i64;                 # VANSH_OUTPUT_*
+}
+
+fn _vansh_output_alloc(): *VanshOutput { return alloc(sizeof(VanshOutput)); }
+
+# An output nothing is known about yet, or 0 without memory.
+fn vansh_output_new(card, device, name): *VanshOutput {
+    var o: *VanshOutput = _vansh_output_alloc();
+    if (o == 0) { return 0; }
+    o.card = card;
+    o.device = device;
+    o.name = name;
+    o.monitor = 0;
+    o.state = VANSH_OUTPUT_OPEN;
+    return o;
+}
+
+# 1 when `s` starts with `prefix`.
+fn _vansh_starts(s, prefix): i64 {
+    var i = 0;
+    while (load8(prefix + i) != 0) {
+        if (load8(s + i) != load8(prefix + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Output i of a vansh_outputs list.
+fn vansh_output_at(outputs, i): *VanshOutput { return vec_get(outputs, i); }
+
+# The value of `key` in an ELD file's "key<tabs>value" lines: where it starts in `text`, or 0.
+fn _vansh_eld_value(text, key): i64 {
+    var len = strlen(key);
+    var at = text;
+    while (load8(at) != 0) {
+        if (_vansh_starts(at, key) == 1 && load8(at + len) == 9) {
+            at = at + len;
+            while (load8(at) == 9 || load8(at) == 32) { at = at + 1; }
+            return at;
+        }
+        while (load8(at) != 0 && load8(at) != 10) { at = at + 1; }
+        if (load8(at) == 10) { at = at + 1; }
+    }
+    return 0;
+}
+
+# 1 when `key` is there with a value other than 0.
+fn _vansh_eld_set(text, key): i64 {
+    var v = _vansh_eld_value(text, key);
+    if (v == 0) { return 0; }
+    return load8(v) >= 49 && load8(v) <= 57;
+}
+
+# The name of the monitor an ELD file describes, if it is there and takes sound; otherwise 0. The name is the
+# monitor's own text, so anything but printable ASCII in it becomes "?".
+fn vansh_eld_monitor(text): i64 {
+    if (_vansh_eld_set(text, "monitor_present") == 0) { return 0; }
+    if (_vansh_eld_set(text, "eld_valid") == 0) { return 0; }
+    if (_vansh_eld_set(text, "sad_count") == 0) { return 0; }
+    var from = _vansh_eld_value(text, "monitor_name");
+    var n = 0;
+    if (from != 0) { while (load8(from + n) != 0 && load8(from + n) != 10) { n = n + 1; } }
+    if (n == 0) { return "with no name"; }
+    var name = alloc(n + 1);
+    if (name == 0) { return "with no name"; }
+    var i = 0;
+    while (i < n) {
+        var c = load8(from + i);
+        if (c < 32 || c > 126) { c = 63; }
+        store8(name + i, c);
+        i = i + 1;
+    }
+    store8(name + n, 0);
+    return name;
+}
+
+# The text of `root`/card`card`/eld#C.`port`, whichever of the card's codecs C has it, or 0.
+fn _vansh_eld_read(root, card, port): i64 {
+    var codec = 0;
+    while (codec < 8) {
+        var path = str_builder_new();
+        str_builder_add_cstr(path, root);
+        str_builder_add_cstr(path, "/card");
+        str_builder_add_int(path, card);
+        str_builder_add_cstr(path, "/eld#");
+        str_builder_add_int(path, codec);
+        str_builder_add_cstr(path, ".");
+        str_builder_add_int(path, port);
+        var len = 0;
+        var text = file_read_whole_max(str_cstr(str_builder_build(path)), 65536, &len);
+        if (text != 0) { return text; }
+        codec = codec + 1;
+    }
+    return 0;
+}
+
+# 1 when card `card`'s mixer has playback switches and nothing gets past them: the master is off, or all the others.
+fn _vansh_card_muted(card): i64 {
+    var tag, mixer = vani_mixer_open(card);
+    if (is_ok(tag) == 0) { return 0; }
+    var master_tag, master = vani_mixer_get_mute(mixer, "Master Playback Switch");
+    var on = 0;
+    var off = 0;
+    var i = 0;
+    while (i < 5) {
+        var name = "Front Playback Switch";
+        if (i == 1) { name = "Speaker Playback Switch"; }
+        if (i == 2) { name = "Headphone Playback Switch"; }
+        if (i == 3) { name = "Line Out Playback Switch"; }
+        if (i == 4) { name = "PCM Playback Switch"; }
+        var one_tag, muted = vani_mixer_get_mute(mixer, name);
+        if (is_ok(one_tag) == 1) {
+            if (muted == 1) { off = off + 1; } else { on = on + 1; }
+        }
+        i = i + 1;
+    }
+    vani_mixer_close(mixer);
+    if (is_ok(master_tag) == 1 && master == 1) { return 1; }
+    return off > 0 && on == 0;
+}
+
+fn _vansh_is_digital(name): i64 {
+    return _vansh_starts(name, "HDMI") == 1 || _vansh_starts(name, "DisplayPort") == 1;
+}
+
+# Work out the state of each output in `outputs`, a vec in order of card and device. A card's HDMI outputs and its
+# monitor descriptions are numbered in the same order: the second output is the one eld#C.1 describes.
+fn vansh_outputs_judge(outputs, root): i64 {
+    var card = 0 - 1;
+    var port = 0;
+    var i = 0;
+    while (i < vec_len(outputs)) {
+        var o: *VanshOutput = vansh_output_at(outputs, i);
+        if (o.card != card) { card = o.card; port = 0; }
+        if (_vansh_is_digital(o.name) == 1) {
+            var text = _vansh_eld_read(root, card, port);
+            if (text != 0) {
+                o.monitor = vansh_eld_monitor(text);
+                o.state = if (o.monitor != 0) { VANSH_OUTPUT_MONITOR } else { VANSH_OUTPUT_EMPTY };
+            }
+            port = port + 1;
+        } elif (_vansh_card_muted(card) == 1) { o.state = VANSH_OUTPUT_MUTED; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Every output of the machine, in order of card and device, with its state: a vec of *VanshOutput.
+fn vansh_outputs(): i64 {
+    var found = yukti_audio_devices_for_direction(YUKTI_AUDIO_PLAYBACK);
+    var outputs = vec_new();
+    var i = 0;
+    while (i < vec_len(found)) {
+        var d = vec_get(found, i);
+        var name = str_cstr(yukti_audio_name(d));
+        var o: *VanshOutput = vansh_output_new(yukti_audio_card(d), yukti_audio_device(d), name);
+        if (o != 0) {
+            # yukti lists them as the directory does, in no order. Insert each in its place.
+            vec_push(outputs, o);
+            var at = vec_len(outputs) - 1;
+            while (at > 0) {
+                var before: *VanshOutput = vansh_output_at(outputs, at - 1);
+                if (before.card < o.card || (before.card == o.card && before.device < o.device)) { break; }
+                vec_set(outputs, at, before);
+                vec_set(outputs, at - 1, o);
+                at = at - 1;
+            }
+        }
+        i = i + 1;
+    }
+    vansh_outputs_judge(outputs, "/proc/asound");
+    return outputs;
+}

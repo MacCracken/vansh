@@ -1,0 +1,32 @@
+# main.cyr — the vansh program: learn four sounds, then hold a conversation about them.
+
+include "lib/tyche.cyr"
+include "lib/rosnet.cyr"
+include "lib/hisab.cyr"
+include "lib/goonj.cyr"
+include "lib/naad.cyr"
+include "lib/svara.cyr"
+include "lib/varna.cyr"
+include "lib/shabdakosh.cyr"
+include "lib/shabda.cyr"
+include "lib/cmdit.cyr"
+
+include "src/sound.cyr"
+include "src/features.cyr"
+include "src/ear.cyr"
+include "src/reply.cyr"
+include "src/tape.cyr"
+include "src/voice.cyr"
+include "src/outputs.cyr"
+include "src/speaker.cyr"
+include "src/turn.cyr"
+include "src/cli.cyr"
+
+fn _entry(): i64 {
+    alloc_init();
+    args_init();
+    var code = vansh_main();
+    sys_exit_group(code);
+    return 0;
+}
+_entry();

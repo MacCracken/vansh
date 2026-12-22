@@ -1,0 +1,144 @@
+# features.cyr — a clip as the 16 x 16 picture the ear looks at.
+#
+# Each of the clip's 16 windows is weighted by a Hann window, transformed by hisab's FFT and summed into 16 mel bands
+# from 100 Hz to 3800 Hz; a feature is ln(1 + the band's magnitude). Rows are time, columns are pitch, so a rising
+# tone is a diagonal line. The recipe is attn11's (its src/hearing.cyr). Nothing here is trained.
+
+enum VanshFeatures {
+    VANSH_WINDOW   = 256;       # samples per window; a power of two, as num_fft needs
+    VANSH_HOP      = 128;       # samples from one window to the next
+    VANSH_ROWS     = 16;        # windows in a clip
+    VANSH_BANDS    = 16;        # mel bands
+    VANSH_BINS     = 128;       # FFT bins below half the sample rate, 31.25 Hz apart
+    VANSH_FEATURES = 256;       # VANSH_ROWS * VANSH_BANDS
+}
+
+var _vansh_hann = 0;            # f64[VANSH_WINDOW]
+var _vansh_mel = 0;             # f64[VANSH_BANDS * VANSH_BINS] filter weights
+var _vansh_mel_from = 0;        # i64[VANSH_BANDS]: a band's first bin with a weight
+var _vansh_mel_to = 0;          # i64[VANSH_BANDS]: one past its last
+var _vansh_fft = 0;             # f64[2 * VANSH_WINDOW]: complex scratch
+var _vansh_mag = 0;             # f64[VANSH_BINS]: magnitude scratch
+
+# Hz to mel (natural-log form) and back.
+fn _vansh_mel_of(freq: f64): f64 {
+    var r: f64 = 1.0 + freq / 700.0;
+    return f64_ln(r);
+}
+
+fn _vansh_freq_of(mel: f64): f64 {
+    var r: f64 = f64_exp(mel);
+    return 700.0 * (r - 1.0);
+}
+
+# Edge `k` of the filterbank in Hz, k from 0 to VANSH_BANDS + 1: evenly spaced in mel from 100 Hz to 3800 Hz. Band b
+# rises from edge b to its centre at edge b + 1 and falls to edge b + 2.
+fn vansh_mel_edge(k): f64 {
+    var lo: f64 = _vansh_mel_of(100.0);
+    var hi: f64 = _vansh_mel_of(3800.0);
+    return _vansh_freq_of(lo + (hi - lo) * f64_from(k) / f64_from(VANSH_BANDS + 1));
+}
+
+# Build the window and the filterbank, once. Every entry point below calls it.
+fn _vansh_features_init(): i64 {
+    if (_vansh_mag != 0) { return 0; }
+    _vansh_hann = t_alloc(VANSH_WINDOW);
+    _vansh_mel = t_alloc(VANSH_BANDS * VANSH_BINS);
+    _vansh_mel_from = t_alloc(VANSH_BANDS);
+    _vansh_mel_to = t_alloc(VANSH_BANDS);
+    _vansh_fft = t_alloc(2 * VANSH_WINDOW);
+    var i = 0;
+    while (i < VANSH_WINDOW) {
+        var turn: f64 = 6.283185307179586 * f64_from(i) / f64_from(VANSH_WINDOW - 1);
+        var w: f64 = 0.5 * (1.0 - f64_cos(turn));
+        store64(_vansh_hann + i * 8, w);
+        i = i + 1;
+    }
+    var bin_hz: f64 = f64_from(VANSH_CLIP_RATE) / f64_from(VANSH_WINDOW);
+    var b = 0;
+    while (b < VANSH_BANDS) {
+        var left: f64 = vansh_mel_edge(b);
+        var mid: f64 = vansh_mel_edge(b + 1);
+        var right: f64 = vansh_mel_edge(b + 2);
+        var from = VANSH_BINS;
+        var to = 0;
+        var k = 1;                                  # bin 0 is the clip's constant offset, not a pitch
+        while (k < VANSH_BINS) {
+            var f: f64 = bin_hz * f64_from(k);
+            var weight: f64 = 0.0;
+            if (f > left && f < mid) { weight = (f - left) / (mid - left); }
+            elif (f >= mid && f < right) { weight = (right - f) / (right - mid); }
+            if (weight > 0.0) {
+                store64(_vansh_mel + (b * VANSH_BINS + k) * 8, weight);
+                if (from == VANSH_BINS) { from = k; }
+                to = k + 1;
+            }
+            k = k + 1;
+        }
+        store64(_vansh_mel_from + b * 8, from);
+        store64(_vansh_mel_to + b * 8, to);
+        b = b + 1;
+    }
+    _vansh_mag = t_alloc(VANSH_BINS);
+    return 0;
+}
+
+# A sample as the ear uses it: not a number is silence, and nothing is louder than 100 times full scale. One infinite
+# sample would otherwise leave the ear with no probability for anything.
+fn _vansh_sample(x: f64): f64 {
+    if (f64_is_nan(x) == 1) { return 0.0; }
+    if (x > 100.0) { return 100.0; }
+    if (x < -100.0) { return -100.0; }
+    return x;
+}
+
+# One window of the clip into _vansh_mag: Hann, FFT, magnitude per bin.
+fn _vansh_spectrum(samples): i64 {
+    var i = 0;
+    while (i < VANSH_WINDOW) {
+        var x: f64 = _vansh_sample(load64(samples + i * 8));
+        var rise: f64 = load64(_vansh_hann + i * 8);
+        store64(_vansh_fft + i * 16, x * rise);
+        store64(_vansh_fft + i * 16 + 8, 0);
+        i = i + 1;
+    }
+    # Err is a window that is not a power of two, which VANSH_WINDOW is; unwrap stops the program if that changes.
+    var tag, val = num_fft(_vansh_fft, VANSH_WINDOW);
+    result_unwrap(tag, val);
+    var k = 0;
+    while (k < VANSH_BINS) {
+        var re: f64 = load64(_vansh_fft + k * 16);
+        var im: f64 = load64(_vansh_fft + k * 16 + 8);
+        var mag: f64 = f64_sqrt(re * re + im * im);
+        store64(_vansh_mag + k * 8, mag);
+        k = k + 1;
+    }
+    return 0;
+}
+
+# wave (VANSH_CLIP_LEN f64 samples) to out (VANSH_FEATURES f64: row by row, low pitch first).
+fn vansh_features(wave, out): i64 {
+    _vansh_features_init();
+    var row = 0;
+    while (row < VANSH_ROWS) {
+        _vansh_spectrum(wave + row * VANSH_HOP * 8);
+        var b = 0;
+        while (b < VANSH_BANDS) {
+            var sum: f64 = 0.0;
+            var weights = _vansh_mel + b * VANSH_BINS * 8;
+            var to = load64(_vansh_mel_to + b * 8);
+            var k = load64(_vansh_mel_from + b * 8);
+            while (k < to) {
+                var weight: f64 = load64(weights + k * 8);
+                var mag: f64 = load64(_vansh_mag + k * 8);
+                sum = sum + weight * mag;
+                k = k + 1;
+            }
+            var feature: f64 = f64_ln(1.0 + sum);
+            store64(out + (row * VANSH_BANDS + b) * 8, feature);
+            b = b + 1;
+        }
+        row = row + 1;
+    }
+    return 0;
+}

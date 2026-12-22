@@ -1,0 +1,129 @@
+# loop.tcyr — the whole loop, and that its own check can fail: src/turn.cyr, src/cli.cyr.
+
+include "lib/assert.cyr"
+include "lib/tyche.cyr"
+include "lib/rosnet.cyr"
+include "lib/hisab.cyr"
+include "lib/goonj.cyr"
+include "lib/naad.cyr"
+include "lib/svara.cyr"
+include "lib/varna.cyr"
+include "lib/shabdakosh.cyr"
+include "lib/shabda.cyr"
+include "lib/cmdit.cyr"
+include "src/sound.cyr"
+include "src/features.cyr"
+include "src/ear.cyr"
+include "src/reply.cyr"
+include "src/tape.cyr"
+include "src/voice.cyr"
+include "src/outputs.cyr"
+include "src/speaker.cyr"
+include "src/turn.cyr"
+include "src/cli.cyr"
+
+fn test_turns(e: *VanshEar): i64 {
+    test_group("turns");
+    # The sentence each sound must be answered with, in VanshSound's order.
+    var said: i64[4];
+    said[0] = "That sound was rising.";
+    said[1] = "That sound was falling.";
+    said[2] = "That was two tones.";
+    said[3] = "That was a steady hum.";
+    var tape: *VanshTape = vansh_tape_new();
+    var wave = t_alloc(VANSH_CLIP_LEN);
+    var end = 0;
+    var kind = 0;
+    while (kind < VANSH_SOUND_COUNT) {
+        var turn = VanshTurn { 0, 0.0, 0, 0, 0, 0 };
+        vansh_sound_make(kind, wave);
+        assert_eq(vansh_turn(e, wave, tape, &turn), VANSH_TURN_OK, "a turn is taken");
+        assert_eq(turn.heard, kind, "...the sound is heard as what it is");
+        assert(turn.sure > 0.5 && turn.sure <= 1.0, "...with a probability to match");
+        assert_eq(streq(turn.reply, said[kind]), 1, "...and answered with its sentence");
+        assert_eq(turn.from, end, "...on the tape after the turn before");
+        end = turn.from + turn.frames;
+        assert_eq(tape.frames, end, "...to the tape's end");
+        # What the turn should have put there, made without it.
+        var why = 0;
+        var want: *VanshTape = vansh_tape_new();
+        vansh_tape_clip(want, wave);
+        vansh_tape_silence(want, 14400);
+        vansh_tape_speech(want, vansh_say(said[kind], &why));
+        vansh_tape_silence(want, 14400);
+        assert_eq(turn.frames, want.frames, "...as long as the sound, its sentence and two pauses");
+        assert(turn.frames == want.frames
+          && memeq(vansh_tape_at(tape, turn.from), vansh_tape_at(want, 0), want.frames * VANSH_FRAME) == 1,
+          "...and holding exactly those");
+        kind = kind + 1;
+    }
+    return 0;
+}
+
+# An ear that hears everything as a falling tone: the loop must answer what it heard, and its check must notice.
+fn test_wrong_ear(e: *VanshEar): i64 {
+    test_group("an ear that is wrong");
+    var bias = e.params + (e.b3 + VANSH_SOUND_FALLING) * 8;
+    var kept = load64(bias);
+    store64(bias, 100000.0);
+    var tape: *VanshTape = vansh_tape_new();
+    var wave = t_alloc(VANSH_CLIP_LEN);
+    var turn = VanshTurn { 0, 0.0, 0, 0, 0, 0 };
+    vansh_sound_make(VANSH_SOUND_HUM, wave);
+    vansh_turn(e, wave, tape, &turn);
+    assert_eq(turn.heard, VANSH_SOUND_FALLING, "a hum is heard as falling");
+    assert_eq(streq(turn.reply, "That sound was falling."), 1, "...and answered as falling");
+    assert_eq(_vansh_talk(e, 0, VANSH_SOUND_COUNT - 1, tape, 0), 3, "the check counts three wrong replies of four");
+    store64(bias, kept);
+    assert_eq(_vansh_talk(e, 0, VANSH_SOUND_COUNT - 1, tape, 0), 0, "and none once the ear is put right");
+    return 0;
+}
+
+fn test_exam(): i64 {
+    test_group("the exam");
+    assert_eq(_vansh_passed(190), 1, "190 of 200 is enough");
+    assert_eq(_vansh_passed(189), 0, "189 is not");
+    assert_eq(_vansh_learn(0), 0, "an ear that had no lesson is not used");
+    return 0;
+}
+
+fn test_verdict(): i64 {
+    test_group("the exit status");
+    assert_eq(_vansh_verdict(0), 0, "0 when every reply matched");
+    assert_eq(_vansh_verdict(1), 1, "1 when one did not");
+    assert_eq(_vansh_verdict(0 - 1), 1, "and 1 when the conversation broke off");
+    return 0;
+}
+
+fn test_version(): i64 {
+    test_group("version");
+    var len = 0;
+    var file = file_read_whole("VERSION", &len);
+    assert(file != 0 && len == strlen(vansh_version()) + 1, "VERSION is one line");
+    assert(file != 0 && memeq(file, vansh_version(), strlen(vansh_version())) == 1,
+      "...the version the program prints");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    rng_seed(2);
+    var e: *VanshEar = _vansh_learn(VANSH_LESSON_STEPS);
+    assert(e != 0, "the ear learns");
+    if (e != 0) {
+        test_turns(e);
+        test_wrong_ear(e);
+    }
+    test_exam();
+    test_verdict();
+    test_version();
+    return assert_summary();
+}
+
+fn _entry(): i64 {
+    var failed = main();
+    if (failed > 0) { failed = 1; }
+    sys_exit_group(failed);
+    return 0;
+}
+_entry();

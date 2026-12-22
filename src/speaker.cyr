@@ -1,0 +1,112 @@
+# speaker.cyr — playing the tape through vani, on one of the outputs in src/outputs.cyr.
+#
+# On Linux vani drives an ALSA device directly, so another program holding it (a sound server playing something) makes
+# it busy. A conversation is one stream: a monitor can take a moment to start on a new one and lose what it began with,
+# so it opens with silence and does not stop between turns.
+
+enum VanshSpeaker {
+    VANSH_CARDS = 32;           # card numbers Linux gives out
+    VANSH_LEAD  = 24000;        # frames of silence a stream opens with: 0.5 s
+}
+
+# Why no output opened, beside vani's own error codes (which are not negative).
+enum VanshNoSpeaker {
+    VANSH_SPEAKER_NONE   = -1;  # the machine has no output
+    VANSH_SPEAKER_OTHER  = -2;  # it has not the one asked for
+    VANSH_SPEAKER_SILENT = -3;  # every output is muted or has nothing connected
+}
+
+# Open and set up one output. Returns vani's handle, or 0 with vani's error code at *why.
+fn _vansh_speaker_try(card, device, why): i64 {
+    var tag, d = vani_open_playback(card, device);
+    if (is_ok(tag) == 0) {
+        store64(why, vani_err_code(d));
+        return 0;
+    }
+    # vani's default format is the tape's: 48 kHz, stereo, signed 16-bit. Whole turns are played from memory, so its
+    # preset with a 64 ms buffer comes first; it asks for exact sizes, and a card that has others gets to choose.
+    var set_tag, set = vani_configure_casual(d, vani_format_default());
+    if (is_ok(set_tag) == 0) { set_tag, set = vani_configure(d, vani_format_default()); }
+    if (is_ok(set_tag) == 0) {
+        store64(why, vani_err_code(set));
+        vani_close(d);
+        return 0;
+    }
+    return d;
+}
+
+# Open the best of `outputs`. card and device narrow the choice, -1 being any; without either, an output nobody could
+# hear is not used. Only outputs as good as the best are tried: when the monitor is in use, saying so is better than
+# playing to a socket that may have nothing in it. Returns vani's handle, with the output at *picked; or 0, with the
+# reason at *why: VANSH_SPEAKER_*, or vani's code for the first that did not open.
+fn vansh_speaker_open(outputs, card, device, picked, why): i64 {
+    var best = VANSH_OUTPUT_EMPTY + 1;
+    var i = 0;
+    while (i < vec_len(outputs)) {
+        var o: *VanshOutput = vansh_output_at(outputs, i);
+        if ((card < 0 || o.card == card) && (device < 0 || o.device == device) && o.state < best) { best = o.state; }
+        i = i + 1;
+    }
+    var named = card >= 0 || device >= 0;
+    if (best > VANSH_OUTPUT_EMPTY) {
+        store64(why, if (named) { VANSH_SPEAKER_OTHER } else { VANSH_SPEAKER_NONE });
+        return 0;
+    }
+    if (best >= VANSH_OUTPUT_MUTED && named == 0) {
+        store64(why, VANSH_SPEAKER_SILENT);
+        return 0;
+    }
+    var reason = 0;
+    i = 0;
+    while (i < vec_len(outputs)) {
+        var one: *VanshOutput = vansh_output_at(outputs, i);
+        if ((card < 0 || one.card == card) && (device < 0 || one.device == device) && one.state == best) {
+            var code = 0;
+            var d = _vansh_speaker_try(one.card, one.device, &code);
+            if (d != 0) {
+                store64(picked, one);
+                return d;
+            }
+            if (reason == 0) { reason = code; }
+        }
+        i = i + 1;
+    }
+    store64(why, reason);
+    return 0;
+}
+
+# Play `frames` frames after what is already playing. Returns when the last of them is on its way, not yet heard: 0, or
+# vani's error code.
+fn vansh_speaker_play(d, pcm, frames): i64 {
+    var done = 0;
+    while (done < frames) {
+        var tag, wrote = vani_play(d, pcm + done * VANSH_FRAME, frames - done);
+        if (is_ok(tag) == 0) { return vani_err_code(wrote); }
+        if (wrote <= 0) { return VANI_ERR_WRITE; }
+        done = done + wrote;
+    }
+    return 0;
+}
+
+# Start a stream, with its opening silence. 0, or vani's error code.
+fn vansh_speaker_start(d): i64 {
+    var tag, ready = vani_prepare(d);
+    if (is_ok(tag) == 0) { return vani_err_code(ready); }
+    var silence = alloc(VANSH_LEAD * VANSH_FRAME);
+    if (silence == 0) { return 0; }
+    memset(silence, 0, VANSH_LEAD * VANSH_FRAME);
+    return vansh_speaker_play(d, silence, VANSH_LEAD);
+}
+
+# Wait until everything played has been heard, which ends the stream. 0, or vani's error code.
+fn vansh_speaker_finish(d): i64 {
+    var tag, end = vani_drain(d);
+    if (is_ok(tag) == 0) { return vani_err_code(end); }
+    return 0;
+}
+
+# Close the device.
+fn vansh_speaker_close(d): i64 {
+    vani_close(d);
+    return 0;
+}

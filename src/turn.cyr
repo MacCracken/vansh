@@ -1,0 +1,41 @@
+# turn.cyr — one turn of the conversation: hear a sound, decide on a reply, speak it.
+
+enum VanshPause {
+    VANSH_PAUSE = 14400;        # frames of silence after a sound and after a reply: 0.3 s
+}
+
+# What happened in a turn.
+struct VanshTurn {
+    heard: i64;                 # the sound the ear named (VANSH_SOUND_*)
+    sure: f64;                  # and its probability
+    reply: i64;                 # the sentence spoken
+    from: i64;                  # where the turn is on the tape: its first frame
+    frames: i64;                # and how many it takes
+    why: i64;                   # shabda's error when vansh_turn returned VANSH_TURN_VOICE
+}
+
+enum VanshTurnResult {
+    VANSH_TURN_OK     = 0;
+    VANSH_TURN_VOICE  = -1;     # the reply could not be spoken
+    VANSH_TURN_MEMORY = -2;     # the tape could not grow
+}
+
+# Listen to `wave` with the ear `e`, answer it, and put the sound and the answer on the tape. The reply follows from
+# what was heard and nothing else: this function is not told which sound was made.
+fn vansh_turn(e: *VanshEar, wave, tape: *VanshTape, out: *VanshTurn): i64 {
+    var sure = 0;
+    out.heard = vansh_ear_hear(e, wave, &sure);
+    out.sure = sure;
+    out.reply = vansh_reply(out.heard);
+    out.from = tape.frames;
+    var why = 0;
+    var speech = vansh_say(out.reply, &why);
+    out.why = why;
+    if (speech == 0) { return VANSH_TURN_VOICE; }
+    if (vansh_tape_clip(tape, wave) < 0) { return VANSH_TURN_MEMORY; }
+    if (vansh_tape_silence(tape, VANSH_PAUSE) < 0) { return VANSH_TURN_MEMORY; }
+    if (vansh_tape_speech(tape, speech) < 0) { return VANSH_TURN_MEMORY; }
+    if (vansh_tape_silence(tape, VANSH_PAUSE) < 0) { return VANSH_TURN_MEMORY; }
+    out.frames = tape.frames - out.from;
+    return VANSH_TURN_OK;
+}

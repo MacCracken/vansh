@@ -1,0 +1,12 @@
+# reply.cyr — what vansh says to each sound.
+
+# The sentence spoken in answer to `kind` (VANSH_SOUND_*), or 0 for a number that is no sound. Each names the sound, so
+# a listener can tell a right answer from a wrong one. Every word is one shabda pronounces correctly, which the test
+# suite checks: "heard", say, is not in its dictionary, and its spelling rules make that "heerd".
+fn vansh_reply(kind): i64 {
+    if (kind == VANSH_SOUND_RISING) { return "That sound was rising."; }
+    if (kind == VANSH_SOUND_FALLING) { return "That sound was falling."; }
+    if (kind == VANSH_SOUND_TWO) { return "That was two tones."; }
+    if (kind == VANSH_SOUND_HUM) { return "That was a steady hum."; }
+    return 0;
+}

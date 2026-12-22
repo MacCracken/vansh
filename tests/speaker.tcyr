@@ -1,0 +1,401 @@
+# speaker.tcyr — choosing a sound output and playing on it, with pretend cards in place of vani's: src/outputs.cyr,
+# src/speaker.cyr, and what src/cli.cyr does with them. The vani_* functions defined below replace the library's, which
+# is why the build warns of duplicates. What a real card does with these calls is not tested here.
+
+include "lib/assert.cyr"
+include "lib/tyche.cyr"
+include "lib/rosnet.cyr"
+include "lib/hisab.cyr"
+include "lib/goonj.cyr"
+include "lib/naad.cyr"
+include "lib/svara.cyr"
+include "lib/varna.cyr"
+include "lib/shabdakosh.cyr"
+include "lib/shabda.cyr"
+include "lib/cmdit.cyr"
+include "src/sound.cyr"
+include "src/features.cyr"
+include "src/ear.cyr"
+include "src/reply.cyr"
+include "src/tape.cyr"
+include "src/voice.cyr"
+include "src/outputs.cyr"
+include "src/speaker.cyr"
+include "src/turn.cyr"
+include "src/cli.cyr"
+
+enum Pretend {
+    CARD_NONE = 0;              # not there
+    CARD_BUSY = 1;
+    CARD_PICKY = 2;             # opens and refuses every format
+    CARD_EXACT = 3;             # refuses the preset's sizes, takes its own
+    CARD_GOOD = 4;
+    HANDLE = 100;               # card c's handle is HANDLE + c
+}
+
+var cards: i64[32];             # what each card is
+var held = 0;                   # devices open now
+var device_asked = 0;
+var preset_asked = 0;           # configure calls, of each kind
+var plain_asked = 0;
+var prepared = 0;               # 1 between prepare and drain
+var drains = 0;
+var play_calls = 0;
+var most = 0;                   # frames one play takes at most
+var unready = 0;                # plays on a device not prepared
+var sound = 0;                  # what the card was given, one play after another
+var frames_played = 0;          # and how much of it
+var fail_prepare = 0;
+var fail_play_at = 0;           # the play call that fails, counted from 1
+var fail_drain = 0;
+var take_nothing = 0;
+var master = 0;                 # the mixer's switches: 0 absent, 1 on, 2 off
+var front = 0;
+var headphone = 0;
+var mixers = 0;                 # mixers open now
+
+fn vani_open_playback(card, device): i64 {
+    device_asked = device;
+    if (cards[card] == CARD_NONE) { return vani_err_result(VANI_ERR_DEVICE_OPEN); }
+    if (cards[card] == CARD_BUSY) { return vani_err_result(VANI_ERR_DEVICE_BUSY); }
+    held = held + 1;
+    return vani_ok(HANDLE + card);
+}
+
+# 1 when `fmt` is what the tape holds.
+fn tape_format(fmt): i64 {
+    if (vani_format_rate(fmt) != 48000 || vani_format_channels(fmt) != 2) { return 0; }
+    return vani_format_alsa(fmt) == SND_PCM_FORMAT_S16_LE;
+}
+
+fn vani_configure_casual(d, fmt): i64 {
+    preset_asked = preset_asked + 1;
+    if (cards[d - HANDLE] == CARD_GOOD && tape_format(fmt) == 1) { return vani_ok(d); }
+    return vani_err_result(VANI_ERR_HW_PARAMS);
+}
+
+fn vani_configure(d, fmt): i64 {
+    plain_asked = plain_asked + 1;
+    if (cards[d - HANDLE] == CARD_PICKY || tape_format(fmt) == 0) { return vani_err_result(VANI_ERR_HW_PARAMS); }
+    return vani_ok(d);
+}
+
+fn vani_mixer_open(card): i64 {
+    if (cards[card] == CARD_NONE) { return vani_err_result(VANI_ERR_MIXER_OPEN); }
+    mixers = mixers + 1;
+    return vani_ok(1);
+}
+
+fn vani_mixer_close(m): i64 {
+    mixers = mixers - 1;
+    return 0;
+}
+
+fn vani_mixer_get_mute(m, name): i64 {
+    var it = 0;
+    if (streq(name, "Master Playback Switch") == 1) { it = master; }
+    if (streq(name, "Front Playback Switch") == 1) { it = front; }
+    if (streq(name, "Headphone Playback Switch") == 1) { it = headphone; }
+    if (it == 0) { return vani_err_result(VANI_ERR_MIXER_ELEM); }
+    return vani_ok(it - 1);
+}
+
+fn vani_prepare(d): i64 {
+    if (fail_prepare == 1) { return vani_err_result(VANI_ERR_PREPARE); }
+    prepared = 1;
+    return vani_ok(d);
+}
+
+fn vani_play(d, pcm, frames): i64 {
+    play_calls = play_calls + 1;
+    if (play_calls == fail_play_at) { return vani_err_result(VANI_ERR_DISCONNECTED); }
+    if (take_nothing == 1) { return vani_ok(0); }
+    if (prepared == 0) { unready = unready + 1; }
+    if (frames > most) { frames = most; }
+    memcpy(sound + frames_played * 4, pcm, frames * 4);
+    frames_played = frames_played + frames;
+    return vani_ok(frames);
+}
+
+fn vani_drain(d): i64 {
+    prepared = 0;
+    drains = drains + 1;
+    if (fail_drain == 1) { return vani_err_result(VANI_ERR_DRAIN); }
+    return vani_ok(d);
+}
+
+fn vani_close(d): i64 {
+    held = held - 1;
+    return 0;
+}
+
+# Every card missing and nothing recorded.
+fn reset(): i64 {
+    var c = 0;
+    while (c < VANSH_CARDS) { cards[c] = CARD_NONE; c = c + 1; }
+    held = 0;
+    preset_asked = 0;
+    plain_asked = 0;
+    prepared = 0;
+    drains = 0;
+    play_calls = 0;
+    most = 1000000000;
+    unready = 0;
+    frames_played = 0;
+    fail_prepare = 0;
+    fail_play_at = 0;
+    fail_drain = 0;
+    take_nothing = 0;
+    master = 0;
+    front = 0;
+    headphone = 0;
+    return 0;
+}
+
+# Add an output to a list, in the state given.
+fn add(outputs, card, device, state): i64 {
+    var o: *VanshOutput = vansh_output_new(card, device, "pretend");
+    o.state = state;
+    vec_push(outputs, o);
+    return 0;
+}
+
+fn test_choosing(): i64 {
+    test_group("choosing an output");
+    var why = 0;
+    var picked = 0;
+    var none = vec_new();
+    reset();
+    assert_eq(vansh_speaker_open(none, 0 - 1, 0 - 1, &picked, &why), 0, "a machine with no output opens none");
+    assert_eq(why, VANSH_SPEAKER_NONE, "...and says so");
+    assert_eq(vansh_speaker_open(none, 2, 0 - 1, &picked, &why), 0, "nor does it when asked for one");
+    assert_eq(why, VANSH_SPEAKER_OTHER, "...which it says it has not");
+
+    # The machine this was written on: four HDMI outputs, a monitor on the second, and a muted analog card. An earlier
+    # vansh played to the muted one, and nobody heard it.
+    var pc = vec_new();
+    add(pc, 0, 3, VANSH_OUTPUT_EMPTY);
+    add(pc, 0, 7, VANSH_OUTPUT_MONITOR);
+    add(pc, 0, 8, VANSH_OUTPUT_EMPTY);
+    add(pc, 1, 0, VANSH_OUTPUT_MUTED);
+    cards[0] = CARD_GOOD;
+    cards[1] = CARD_GOOD;
+    assert_eq(vansh_speaker_open(pc, 0 - 1, 0 - 1, &picked, &why), HANDLE, "the output with a monitor is chosen");
+    assert_eq(device_asked, 7, "...at its own device");
+    assert_eq(picked, vec_get(pc, 1), "...and handed back");
+    assert(preset_asked == 1 && plain_asked == 0, "...set up once, with the preset, in the tape's format");
+    vansh_speaker_close(HANDLE);
+    assert_eq(held, 0, "...until it is closed");
+    cards[0] = CARD_BUSY;
+    assert_eq(vansh_speaker_open(pc, 0 - 1, 0 - 1, &picked, &why), 0, "when it is in use, no other is played on");
+    assert_eq(why, VANI_ERR_DEVICE_BUSY, "...and that is the reason");
+    assert_eq(vansh_speaker_open(pc, 1, 0 - 1, &picked, &why), HANDLE + 1, "a card asked for is used, muted or not");
+    vansh_speaker_close(HANDLE + 1);
+    cards[0] = CARD_GOOD;
+    assert_eq(vansh_speaker_open(pc, 0 - 1, 8, &picked, &why), HANDLE, "so is a device, connected or not");
+    assert_eq(device_asked, 8, "...that very one");
+    vansh_speaker_close(HANDLE);
+    assert_eq(vansh_speaker_open(pc, 1, 7, &picked, &why), 0, "a device of another card is not taken for it");
+    assert_eq(why, VANSH_SPEAKER_OTHER, "...there is no such output");
+
+    var dead = vec_new();
+    add(dead, 0, 3, VANSH_OUTPUT_EMPTY);
+    add(dead, 1, 0, VANSH_OUTPUT_MUTED);
+    assert_eq(vansh_speaker_open(dead, 0 - 1, 0 - 1, &picked, &why), 0, "nothing is played where nobody can hear");
+    assert_eq(why, VANSH_SPEAKER_SILENT, "...and that is the reason");
+
+    var many = vec_new();
+    add(many, 2, 0, VANSH_OUTPUT_OPEN);
+    add(many, 3, 0, VANSH_OUTPUT_OPEN);
+    add(many, 4, 0, VANSH_OUTPUT_OPEN);
+    cards[2] = CARD_BUSY;
+    cards[3] = CARD_PICKY;
+    assert_eq(vansh_speaker_open(many, 0 - 1, 0 - 1, &picked, &why), 0, "of three alike, none opens when none can");
+    assert_eq(why, VANI_ERR_DEVICE_BUSY, "...for the first one's reason");
+    assert_eq(held, 0, "...and one that refused the format is closed");
+    cards[4] = CARD_EXACT;
+    preset_asked = 0;
+    plain_asked = 0;
+    assert_eq(vansh_speaker_open(many, 4, 0 - 1, &picked, &why), HANDLE + 4, "a card with other buffer sizes opens");
+    assert(preset_asked == 1 && plain_asked == 1, "...on its own sizes, after the preset's");
+    vansh_speaker_close(HANDLE + 4);
+    assert_eq(vansh_speaker_open(many, 0 - 1, 0 - 1, &picked, &why), HANDLE + 4, "and is the one of the three used");
+    assert_eq(held, 1, "...alone");
+    return 0;
+}
+
+# Write a monitor's description where the kernel keeps it, under build/test-asound.
+fn describe(path, text): i64 {
+    assert_eq(file_write_all(path, text, strlen(text)), strlen(text), "a description is written");
+    return 0;
+}
+
+fn state_of(outputs, i): i64 {
+    var o: *VanshOutput = vansh_output_at(outputs, i);
+    return o.state;
+}
+
+fn test_judging(): i64 {
+    test_group("what can be heard");
+    # As /proc/asound/card0/eld#0.1 has it, shortened.
+    var acer = "monitor_present\t\t1\neld_valid\t\t1\nmonitor_name\t\tXB323U\nsad_count\t\t1\n";
+    var gone = "monitor_present\t\t0\neld_valid\t\t0\n";
+    assert_eq(streq(vansh_eld_monitor(acer), "XB323U"), 1, "a monitor that takes sound is known by its name");
+    assert_eq(vansh_eld_monitor(gone), 0, "no monitor, no name");
+    assert_eq(vansh_eld_monitor(""), 0, "nor from an empty file");
+    assert_eq(vansh_eld_monitor("monitor_present\t\t1\neld_valid\t\t1\nmonitor_name\t\tX\nsad_count\t\t0\n"), 0,
+      "a monitor that takes no sound does not count");
+    assert_eq(vansh_eld_monitor("monitor_present\t\t1\neld_valid\t\t0\nsad_count\t\t1\n"), 0,
+      "nor one whose description is not valid");
+    var rude = "monitor_present\t\t1\neld_valid\t\t1\nmonitor_name\t\tA\x1b[2J\nsad_count\t\t2\n";
+    assert_eq(streq(vansh_eld_monitor(rude), "A?[2J"), 1, "a name cannot command the terminal");
+
+    reset();
+    sys_mkdir("build/test-asound", 493);
+    sys_mkdir("build/test-asound/card0", 493);
+    describe("build/test-asound/card0/eld#0.0", gone);
+    describe("build/test-asound/card0/eld#0.1", acer);
+    var pc = vec_new();
+    vec_push(pc, vansh_output_new(0, 3, "HDMI 0"));
+    vec_push(pc, vansh_output_new(0, 7, "HDMI 1"));
+    vec_push(pc, vansh_output_new(0, 8, "HDMI 2"));
+    vec_push(pc, vansh_output_new(1, 0, "ALC897 Analog"));
+    cards[1] = CARD_GOOD;
+    front = 2;
+    headphone = 2;
+    vansh_outputs_judge(pc, "build/test-asound");
+    assert_eq(state_of(pc, 0), VANSH_OUTPUT_EMPTY, "an HDMI output with no monitor is empty");
+    assert_eq(state_of(pc, 1), VANSH_OUTPUT_MONITOR, "the second is the one the second description is of");
+    var acer_out: *VanshOutput = vansh_output_at(pc, 1);
+    assert_eq(streq(acer_out.monitor, "XB323U"), 1, "...with its monitor's name");
+    assert_eq(state_of(pc, 2), VANSH_OUTPUT_OPEN, "one with no description may be anything");
+    assert_eq(state_of(pc, 3), VANSH_OUTPUT_MUTED, "a card with every switch off is muted");
+    assert_eq(mixers, 0, "...and its mixer is closed again");
+    sys_unlink("build/test-asound/card0/eld#0.0");
+    sys_unlink("build/test-asound/card0/eld#0.1");
+
+    assert_eq(_vansh_card_muted(1), 1, "both switches off: muted");
+    headphone = 1;
+    assert_eq(_vansh_card_muted(1), 0, "one on: not muted");
+    master = 2;
+    assert_eq(_vansh_card_muted(1), 1, "...unless the master is off");
+    master = 1;
+    front = 0;
+    headphone = 0;
+    assert_eq(_vansh_card_muted(1), 0, "a master that is on and nothing else: not muted");
+    master = 0;
+    assert_eq(_vansh_card_muted(1), 0, "no switches at all: not known to be muted");
+    assert_eq(_vansh_card_muted(9), 0, "nor is a card whose mixer does not open");
+
+    # This machine's own, whatever they are: in order, and each named.
+    var mine = vansh_outputs();
+    var out_of_place = 0;
+    var i = 0;
+    while (i < vec_len(mine)) {
+        var o: *VanshOutput = vansh_output_at(mine, i);
+        if (strlen(o.name) == 0) { out_of_place = out_of_place + 1; }
+        if (i > 0) {
+            var before: *VanshOutput = vansh_output_at(mine, i - 1);
+            if (before.card * 100 + before.device >= o.card * 100 + o.device) { out_of_place = out_of_place + 1; }
+        }
+        i = i + 1;
+    }
+    assert_eq(out_of_place, 0, "this machine's outputs are listed in order, with names");
+    return 0;
+}
+
+fn all_zero(p, n): i64 {
+    var i = 0;
+    while (i < n) { if (load8(p + i) != 0) { return 0; } i = i + 1; }
+    return 1;
+}
+
+fn test_playing(): i64 {
+    test_group("playing");
+    var pcm = alloc(4000);
+    var i = 0;
+    while (i < 4000) { store8(pcm + i, i * 7 + i / 256); i = i + 1; }
+    reset();
+    assert_eq(vansh_speaker_start(HANDLE), 0, "a stream starts");
+    assert_eq(frames_played, 24000, "...with half a second of silence");
+    assert_eq(all_zero(sound, 96000), 1, "...which it is");
+    assert_eq(unready, 0, "...on a prepared device");
+    play_calls = 0;
+    frames_played = 0;
+    most = 300;
+    assert_eq(vansh_speaker_play(HANDLE, pcm, 1000), 0, "1000 frames play on a card that takes 300 at a time");
+    assert_eq(play_calls, 4, "...in four calls");
+    assert_eq(frames_played, 1000, "...all of them");
+    assert_eq(memeq(sound, pcm, 4000), 1, "...each from where the last one ended");
+    assert_eq(drains, 0, "...and the stream goes on");
+    assert_eq(vansh_speaker_finish(HANDLE), 0, "it ends when it is asked to");
+    assert_eq(drains, 1, "...once all of it has been heard");
+    reset();
+    fail_prepare = 1;
+    assert_eq(vansh_speaker_start(HANDLE), VANI_ERR_PREPARE, "a refused prepare is reported");
+    assert_eq(play_calls, 0, "...before anything is played");
+    reset();
+    prepared = 1;
+    most = 300;
+    fail_play_at = 2;
+    assert_eq(vansh_speaker_play(HANDLE, pcm, 1000), VANI_ERR_DISCONNECTED, "a card pulled out is reported");
+    assert_eq(play_calls, 2, "...at once");
+    reset();
+    take_nothing = 1;
+    assert_eq(vansh_speaker_play(HANDLE, pcm, 1000), VANI_ERR_WRITE, "a card that takes nothing is an error");
+    reset();
+    fail_drain = 1;
+    assert_eq(vansh_speaker_finish(HANDLE), VANI_ERR_DRAIN, "a refused drain is reported");
+    return 0;
+}
+
+# The conversation as _vansh_talk plays it. The ear is untrained, so what it hears here is chance.
+fn test_talking(): i64 {
+    test_group("talking");
+    var e: *VanshEar = vansh_ear_default();
+    var tape: *VanshTape = vansh_tape_new();
+    reset();
+    assert(_vansh_talk(e, 0, VANSH_SOUND_COUNT - 1, tape, HANDLE) >= 0, "a conversation is played");
+    assert_eq(play_calls, 5, "...the opening silence and four turns");
+    assert_eq(frames_played, 24000 + tape.frames, "...every frame of them");
+    assert_eq(memeq(sound + 96000, vansh_tape_at(tape, 0), tape.frames * 4), 1, "...as the tape has them");
+    assert_eq(unready, 0, "...in one stream");
+    assert_eq(drains, 1, "...heard to its end");
+    var before = tape.frames;
+    reset();
+    assert(_vansh_talk(e, VANSH_SOUND_HUM, VANSH_SOUND_HUM, tape, HANDLE) >= 0, "another is played after it");
+    assert_eq(frames_played, 24000 + tape.frames - before, "...without the one before");
+    assert_eq(memeq(sound + 96000, vansh_tape_at(tape, before), (tape.frames - before) * 4), 1, "...and as it is");
+    reset();
+    assert(_vansh_talk(e, VANSH_SOUND_HUM, VANSH_SOUND_HUM, tape, 0) >= 0, "with no speaker one is held in silence");
+    assert_eq(play_calls + drains, 0, "...and vani is not called");
+    fail_play_at = 3;
+    assert_eq(_vansh_talk(e, 0, VANSH_SOUND_COUNT - 1, tape, HANDLE), 0 - 1, "a card that fails ends the conversation");
+    assert_eq(play_calls, 3, "...at the turn it failed on");
+    reset();
+    fail_prepare = 1;
+    assert_eq(_vansh_talk(e, 0, 0, tape, HANDLE), 0 - 1, "so does one that does not start");
+    reset();
+    fail_drain = 1;
+    assert_eq(_vansh_talk(e, 0, 0, tape, HANDLE), 0 - 1, "and one that does not finish");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    rng_seed(3);
+    sound = alloc(4000000);                          # a conversation is 1.4 MB, its opening silence 96 KB
+    test_choosing();
+    test_judging();
+    test_playing();
+    test_talking();
+    return assert_summary();
+}
+
+fn _entry(): i64 {
+    var failed = main();
+    if (failed > 0) { failed = 1; }
+    sys_exit_group(failed);
+    return 0;
+}
+_entry();

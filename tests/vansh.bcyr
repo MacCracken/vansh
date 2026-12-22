@@ -1,0 +1,70 @@
+# vansh.bcyr — what a run spends its time on. docs/benchmarks.md holds the numbers.
+
+include "lib/tyche.cyr"
+include "lib/rosnet.cyr"
+include "lib/hisab.cyr"
+include "lib/goonj.cyr"
+include "lib/naad.cyr"
+include "lib/svara.cyr"
+include "lib/varna.cyr"
+include "lib/shabdakosh.cyr"
+include "lib/shabda.cyr"
+include "src/sound.cyr"
+include "src/features.cyr"
+include "src/ear.cyr"
+include "src/reply.cyr"
+include "src/tape.cyr"
+include "src/voice.cyr"
+
+fn main(): i64 {
+    alloc_init();
+    rng_seed(1);
+    var wave = t_alloc(VANSH_CLIP_LEN);
+    var picture = t_alloc(VANSH_FEATURES);
+    var e: *VanshEar = vansh_ear_default();
+    var why = 0;
+
+    var make = bench_new("make a clip");
+    bench_batch_start(make);
+    var i = 0;
+    while (i < 500) { vansh_sound_make(i % VANSH_SOUND_COUNT, wave); i = i + 1; }
+    bench_batch_stop(make, 500);
+    bench_report(make);
+
+    var look = bench_new("a clip's features");
+    bench_batch_start(look);
+    i = 0;
+    while (i < 500) { vansh_features(wave, picture); i = i + 1; }
+    bench_batch_stop(look, 500);
+    bench_report(look);
+
+    var hear = bench_new("hear a clip");
+    bench_batch_start(hear);
+    i = 0;
+    while (i < 500) { vansh_ear_hear(e, wave, 0); i = i + 1; }
+    bench_batch_stop(hear, 500);
+    bench_report(hear);
+
+    var learn = bench_new("one training step (32 clips)");
+    bench_batch_start(learn);
+    vansh_ear_train(e, 10);
+    bench_batch_stop(learn, 10);
+    bench_report(learn);
+
+    var load = bench_new("load the dictionary and voice");
+    bench_batch_start(load);
+    vansh_voice_init();
+    bench_batch_stop(load, 1);
+    bench_report(load);
+
+    var speak = bench_new("speak a reply");
+    bench_batch_start(speak);
+    i = 0;
+    while (i < 20) { vansh_say(vansh_reply(i % VANSH_SOUND_COUNT), &why); i = i + 1; }
+    bench_batch_stop(speak, 20);
+    bench_report(speak);
+    return 0;
+}
+
+fn _entry(): i64 { var r = main(); sys_exit_group(r); return 0; }
+_entry();

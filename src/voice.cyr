@@ -1,0 +1,27 @@
+# voice.cyr — text to speech: shabda turns English into phonemes, svara renders them.
+
+var _vansh_english = 0;         # shabda's English engine, dictionary included
+var _vansh_person = 0;          # svara's default voice
+
+# Load the dictionary and the voice, once. 0, or -1 when there is no memory for them.
+fn vansh_voice_init(): i64 {
+    if (_vansh_person != 0) { return 0; }
+    _vansh_english = shabda_g2p_new(SHABDA_LANG_ENGLISH);
+    if (_vansh_english == 0) { return 0 - 1; }
+    _vansh_person = svara_voice_default();
+    if (_vansh_person == 0) { return 0 - 1; }
+    return 0;
+}
+
+# Speak `text`: a vec of f64 samples at VANSH_VOICE_RATE, or 0 with shabda's error at *why (0 there: no voice loaded).
+fn vansh_say(text, why): i64 {
+    store64(why, 0);
+    if (vansh_voice_init() < 0) { return 0; }
+    var samples = 0;
+    var err = shabda_speak(_vansh_english, text, _vansh_person, f64_from(VANSH_VOICE_RATE), &samples);
+    if (shabda_is_err(err) == 1) {
+        store64(why, err);
+        return 0;
+    }
+    return samples;
+}
