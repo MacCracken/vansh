@@ -1,11 +1,11 @@
 # cli.cyr — the command line and what it prints.
 
 # The release this source is; the test suite holds it to the VERSION file.
-fn vansh_version(): i64 { return "0.1.0"; }
+fn vansh_version(): i64 { return "0.2.0"; }
 
 enum VanshExam {
     VANSH_EXAM_CLIPS = 200;     # new clips the ear is tried on after its lesson
-    VANSH_EXAM_PASS  = 190;     # and how many it must name to be used
+    VANSH_EXAM_PASS  = 140;     # and how many it must be right about to be used; many are drowned in hiss
 }
 
 # The registered flags, by cmdit index.
@@ -16,6 +16,12 @@ struct VanshOptions {
     card: i64;
     device: i64;
     outputs: i64;
+    inputs: i64;
+    unmute: i64;
+    meter: i64;
+    boost: i64;
+    listen: i64;
+    hear: i64;
     seed: i64;
 }
 
@@ -31,6 +37,10 @@ fn _vansh_column(s, width): i64 {
 }
 
 fn _vansh_flags(h, o: *VanshOptions): i64 {
+    o.listen = cmdit_bool(h, 0, "listen", "listen to the microphone and answer, until Ctrl-C");
+    o.hear = cmdit_str(h, 0, "hear", 0, "listen to this WAV file (48 kHz) in place of a microphone");
+    cmdit_metavar(h, o.hear, "FILE");
+    cmdit_reject_flag_value(h, o.hear);
     o.sound = cmdit_enum(h, 0, "sound", "all", "all|rising|falling|two-tones|hum", "the sound to make");
     o.mute = cmdit_bool(h, 0, "mute", "do not use a speaker");
     o.wav = cmdit_str(h, 0, "wav", 0, "also write the conversation to this WAV file");
@@ -41,6 +51,10 @@ fn _vansh_flags(h, o: *VanshOptions): i64 {
     o.device = cmdit_int(h, 0, "device", 0 - 1, "the card's playback device; -1 is any");
     cmdit_range(h, o.device, 0 - 1, VANSH_CARDS - 1);
     o.outputs = cmdit_bool(h, 0, "outputs", "list the sound outputs and stop");
+    o.inputs = cmdit_bool(h, 0, "inputs", "listen to each sound input, say how loud it is, and stop");
+    o.unmute = cmdit_bool(h, 0, "unmute", "with --inputs: turn recording on where it is off, and leave it on");
+    o.meter = cmdit_bool(h, 0, "meter", "show how loud the loudest sound input is for ten seconds, and stop");
+    o.boost = cmdit_bool(h, 0, "boost", "with --meter: turn the microphone boost up, and leave it up");
     o.seed = cmdit_int(h, 0, "seed", 1, "start of the random numbers; the same seed makes the same sounds");
     return 0;
 }
@@ -62,14 +76,14 @@ fn _vansh_learn(steps): *VanshEar {
     _vansh_out("Learning four sounds... ");
     var began = clock_now_ms();
     var e: *VanshEar = vansh_ear_default();
-    if (e == 0 || vansh_ear_train(e, steps) < 0) {
+    if (e == 0 || vansh_ear_train(e, VANSH_LESSON_CLIPS, steps) < 0) {
         _vansh_out("\n");
         _vansh_err("vansh: the training failed\n");
         return 0;
     }
     var right = vansh_ear_score(e, VANSH_EXAM_CLIPS);
     fmt_float(f64_div(f64_from(clock_now_ms() - began), 1000.0), 1);
-    _vansh_out(" s, and named ");
+    _vansh_out(" s, and was right about ");
     fmt_int(right);
     _vansh_out(" of ");
     fmt_int(VANSH_EXAM_CLIPS);
@@ -78,10 +92,35 @@ fn _vansh_learn(steps): *VanshEar {
     return e;
 }
 
-# Print one turn: what was made, what was heard, how sure, and the reply.
-fn _vansh_report(made, turn: *VanshTurn): i64 {
+# Say why the microphone cannot be listened to. Returns -1.
+fn _vansh_listen_error(code): i64 {
+    _vansh_err("vansh: cannot listen: ");
+    if (code == VANI_ERR_DEVICE_BUSY) { _vansh_err("another program is using the sound input"); }
+    elif (code == VANI_ERR_DEVICE_OPEN) { _vansh_err("the sound input did not open; this login may not use it"); }
+    else { _vansh_err(vani_err_name(code)); }
+    _vansh_err("\n");
+    return 0 - 1;
+}
+
+# Print a sound from outside: how long it was, what was heard and how sure, and the reply.
+fn _vansh_heard(len, turn: *VanshTurn, r): i64 {
+    _vansh_out("  ");
+    fmt_float(f64_div(f64_from(len), f64_from(VANSH_CLIP_RATE)), 1);
+    _vansh_out(" s  ");
+    if (r == VANSH_TURN_NOTHING) { _vansh_out("heard something else\n"); return 0; }
+    return _vansh_answer(turn);
+}
+
+# Print one turn: what was made, what was heard and how sure, and the reply.
+fn _vansh_report(made, turn: *VanshTurn, r): i64 {
     _vansh_out("  made ");
     _vansh_column(vansh_sound_name(made), 11);
+    if (r == VANSH_TURN_NOTHING) { _vansh_out("heard something else\n"); return 0; }
+    return _vansh_answer(turn);
+}
+
+# Print the second half of either: what was heard, how sure, and the reply.
+fn _vansh_answer(turn: *VanshTurn): i64 {
     _vansh_out("heard ");
     _vansh_column(vansh_sound_name(turn.heard), 11);
     fmt_float(f64_mul(turn.sure, 100.0), 1);
@@ -113,12 +152,131 @@ fn _vansh_list_outputs(outputs): i64 {
         _vansh_out(" --device ");
         fmt_int(o.device);
         _vansh_out("  ");
-        _vansh_column(o.name, 24);
+        _vansh_column(o.name, 22);
+        _vansh_out("  ");
         _vansh_output_note(o);
         _vansh_out("\n");
         i = i + 1;
     }
     return 0;
+}
+
+# Print a level in dB, right-aligned in 6 columns.
+fn _vansh_decibels_out(x: f64): i64 {
+    if (x <= 0.0 - 199.0) { return _vansh_out("  none"); }
+    if (x > 0.0 - 9.95) { _vansh_out(" "); }
+    if (x > 0.0 - 99.95) { _vansh_out(" "); }
+    if (x >= 0.0) { _vansh_out(" "); }
+    return fmt_float(x, 1);
+}
+
+# Listen to each input and list it, one a line. Turns recording on first where it is off, if `unmute` is 1. Returns the
+# program's exit status.
+fn _vansh_list_inputs(inputs, unmute): i64 {
+    if (vec_len(inputs) == 0) { _vansh_out("This machine has no sound input.\n"); }
+    var off = 0;
+    var i = 0;
+    while (i < vec_len(inputs)) {
+        var mic: *VanshInput = vansh_input_at(inputs, i);
+        vansh_input_mixer(mic, unmute);
+        vansh_input_listen(mic);
+        _vansh_out("  card ");
+        fmt_int(mic.card);
+        _vansh_out(" device ");
+        fmt_int(mic.device);
+        _vansh_out("  ");
+        _vansh_column(mic.name, 24);
+        _vansh_out("  ");
+        if (mic.why == VANI_ERR_DEVICE_BUSY) { _vansh_out("another program is using it"); }
+        elif (mic.why == VANI_ERR_DEVICE_OPEN) { _vansh_out("did not open; this login may not use it"); }
+        elif (mic.why != 0) { _vansh_out(vani_err_name(mic.why)); }
+        else {
+            _vansh_out("level");
+            _vansh_decibels_out(mic.level);
+            _vansh_out(" dB  peak");
+            _vansh_decibels_out(mic.peak);
+            _vansh_out(" dB");
+        }
+        if (mic.gain >= 0) { _vansh_out("  gain "); fmt_int(mic.gain); _vansh_out("%"); }
+        if (mic.muted == 1) { _vansh_out("  muted"); off = off + 1; }
+        _vansh_out("\n");
+        i = i + 1;
+    }
+    if (off > 0 && unmute == 0) { _vansh_out("Recording is off on a muted input. --unmute turns it on.\n"); }
+    if (off > 0 && unmute == 1) {
+        _vansh_err("vansh: recording could not be turned on\n");
+        return CMDIT_EXIT_RUN;
+    }
+    return CMDIT_EXIT_OK;
+}
+
+# Show how loud `mic` is, as a bar every quarter of a second for ten seconds. 0, or vani's error code.
+fn _vansh_show_meter(mic: *VanshInput): i64 {
+    var why = 0;
+    var d = vansh_mic_open(mic.card, mic.device, &why);
+    if (d == 0) { return why; }
+    var pcm = alloc(VANSH_LEVEL_SKIP * vansh_mic_frame(d));
+    var fmt = vani_format_get(d);
+    var m: *VanshLoudness = vansh_loudness_new(vani_format_channels(fmt), vani_format_bit_depth(fmt));
+    var code = if (pcm == 0 || m == 0) { VANI_ERR_READ } else { 0 };
+    var i = 0;
+    while (code == 0 && i <= 40) {
+        code = vansh_mic_read(d, pcm, VANSH_LEVEL_SKIP);
+        if (code == 0) {
+            vansh_loudness_reset(m);
+            vansh_loudness_add(m, pcm, VANSH_LEVEL_SKIP);
+            var peak = 0;
+            var level: f64 = vansh_loudness_level(m, &peak);
+            if (i > 0) {                             # the first quarter is the converter settling
+                _vansh_decibels_out(level);
+                _vansh_out(" dB  ");
+                var bar: f64 = 0.0 - 118.0;
+                while (bar < level) { _vansh_out("#"); bar = bar + 2.0; }
+                _vansh_out("\n");
+            }
+        }
+        i = i + 1;
+    }
+    vani_close(d);
+    return code;
+}
+
+# Listen to every input and return the loudest that is not muted, or a muted one when there is no other, or 0 after
+# saying that none could be listened to.
+fn _vansh_loudest(inputs): *VanshInput {
+    var best: *VanshInput = 0;
+    var i = 0;
+    while (i < vec_len(inputs)) {
+        var mic: *VanshInput = vansh_input_at(inputs, i);
+        vansh_input_mixer(mic, 0);
+        vansh_input_listen(mic);
+        if (mic.why == 0) {
+            if (best == 0) { best = mic; }
+            elif (mic.muted < best.muted || (mic.muted == best.muted && mic.level > best.level)) { best = mic; }
+        }
+        i = i + 1;
+    }
+    if (best == 0) { _vansh_err("vansh: no sound input could be listened to (--inputs says why)\n"); }
+    return best;
+}
+
+# Show the loudest input's meter, with its card's boost turned up first if `boost` is 1. Returns the program's exit
+# status.
+fn _vansh_meter(inputs, boost): i64 {
+    var best: *VanshInput = _vansh_loudest(inputs);
+    if (best == 0) { return CMDIT_EXIT_RUN; }
+    _vansh_out("Listening to ");
+    _vansh_out(best.name);
+    _vansh_out(if (best.muted == 1) { ", which is muted. " } else { ". " });
+    if (boost == 1) {
+        if (vansh_input_boost(best.card) > 0) { _vansh_out("Its microphone boost is all the way up. "); }
+        else { _vansh_out("No microphone boost was found on it. "); }
+    }
+    _vansh_out("Tap the microphone or speak into it.\n");
+    var code = _vansh_show_meter(best);
+    if (code == 0) { return CMDIT_EXIT_OK; }
+    _vansh_listen_error(code);
+    return CMDIT_EXIT_RUN;
 }
 
 # Say what is played on, and that it cannot be heard if that is so.
@@ -161,10 +319,56 @@ fn _vansh_speaker_error(code): i64 {
     return 0;
 }
 
+# 1 after saying what went wrong when vansh_turn returned an error, 0 when it did not.
+fn _vansh_turn_failed(r, why): i64 {
+    if (r == VANSH_TURN_OK || r == VANSH_TURN_NOTHING) { return 0; }
+    if (r == VANSH_TURN_VOICE && why != 0) {
+        _vansh_err("vansh: cannot speak: ");
+        _vansh_err(shabda_err_name(why));
+        _vansh_err("\n");
+        return 1;
+    }
+    _vansh_err("vansh: out of memory\n");
+    return 1;
+}
+
+# Answer each sound in `source` until it ends, playing the replies unless speaker is 0. What a microphone heard is not
+# kept, or the tape would grow for ever. Returns how many sounds were answered, or -1 when listening or speaking failed
+# (already reported).
+fn _vansh_converse(e: *VanshEar, source: *VanshSource, tape: *VanshTape, speaker): i64 {
+    var answered = 0;
+    while (1 == 1) {
+        var got = vansh_listen(source);
+        if (got == VANSH_LISTEN_END) { return answered; }
+        if (got == VANSH_LISTEN_ERROR) { return _vansh_listen_error(source.why); }
+        var g: *VanshGate = source.gate;
+        var turn = VanshTurn { 0, 0.0, 0, 0, 0, 0, 0 };
+        var r = vansh_turn(e, vansh_gate_clip(g), g.len, source.room, tape, &turn);
+        if (_vansh_turn_failed(r, turn.why) == 1) { return 0 - 1; }
+        if (source.mic == 0) { _vansh_out("  at "); fmt_float(vansh_listen_at(source), 1); _vansh_out(" s:"); }
+        _vansh_heard(g.len, &turn, r);
+        if (r == VANSH_TURN_OK) {
+            answered = answered + 1;
+            if (speaker != 0) {
+                var code = vansh_speaker_start(speaker);
+                if (code == 0) {
+                    code = vansh_speaker_play(speaker, vansh_tape_at(tape, turn.said), tape.frames - turn.said);
+                }
+                if (code == 0) { code = vansh_speaker_finish(speaker); }
+                if (code != 0) { _vansh_speaker_error(code); return 0 - 1; }
+                code = vansh_listen_again(source);
+                if (code != 0) { return _vansh_listen_error(code); }
+            }
+        }
+        if (source.mic != 0) { tape.frames = 0; }
+    }
+    return answered;
+}
+
 # Make each sound asked for, take a turn on it, and play the turn (speaker 0 plays nothing). Returns how many sounds
 # were heard as another, or -1 when a turn could not be taken or played (already reported).
 fn _vansh_talk(e: *VanshEar, first, last, tape: *VanshTape, speaker): i64 {
-    var wave = t_alloc(VANSH_CLIP_LEN);
+    var wave = t_alloc(VANSH_CLIP_LONG);
     var wrong = 0;
     if (speaker != 0) {
         var started = vansh_speaker_start(speaker);
@@ -172,19 +376,13 @@ fn _vansh_talk(e: *VanshEar, first, last, tape: *VanshTape, speaker): i64 {
     }
     var made = first;
     while (made <= last) {
-        var turn = VanshTurn { 0, 0.0, 0, 0, 0, 0 };
-        vansh_sound_make(made, wave);
-        var r = vansh_turn(e, wave, tape, &turn);
-        if (r == VANSH_TURN_VOICE) {
-            _vansh_err("vansh: cannot speak: ");
-            if (turn.why == 0) { _vansh_err("out of memory\n"); }
-            else { _vansh_err(shabda_err_name(turn.why)); _vansh_err("\n"); }
-            return 0 - 1;
-        }
-        if (r != VANSH_TURN_OK) { _vansh_err("vansh: out of memory\n"); return 0 - 1; }
-        _vansh_report(made, &turn);
-        if (turn.heard != made) { wrong = wrong + 1; }
-        if (speaker != 0) {
+        var turn = VanshTurn { 0, 0.0, 0, 0, 0, 0, 0 };
+        var len = vansh_sound_example(made, wave);
+        var r = vansh_turn(e, wave, len, 0, tape, &turn);
+        if (_vansh_turn_failed(r, turn.why) == 1) { return 0 - 1; }
+        _vansh_report(made, &turn, r);
+        if (r == VANSH_TURN_NOTHING || turn.heard != made) { wrong = wrong + 1; }
+        if (speaker != 0 && r == VANSH_TURN_OK) {
             var code = vansh_speaker_play(speaker, vansh_tape_at(tape, turn.from), turn.frames);
             if (code != 0) { _vansh_speaker_error(code); return 0 - 1; }
         }
@@ -209,6 +407,45 @@ fn _vansh_save(tape: *VanshTape, path): i64 {
     return 0 - 1;
 }
 
+# The loudest microphone of `inputs`, or 0 after saying what is wrong. This comes before the lesson, which nobody should
+# wait for only to be told there is none.
+fn _vansh_live_input(inputs): *VanshInput {
+    var best: *VanshInput = _vansh_loudest(inputs);
+    if (best == 0) { return 0; }
+    if (best.muted == 1 || best.level < 0.0 - 199.0) {
+        _vansh_err("vansh: every sound input is silent or muted (--inputs lists them; --unmute turns recording on)\n");
+        return 0;
+    }
+    return best;
+}
+
+# Open the microphone `input`, or 0 after saying what is wrong. Its handle is left at *mic to be closed.
+fn _vansh_source_live(input: *VanshInput, mic): *VanshSource {
+    var why = 0;
+    var d = vansh_mic_open(input.card, input.device, &why);
+    if (d == 0) { _vansh_listen_error(why); return 0; }
+    store64(mic, d);
+    var s: *VanshSource = vansh_source_mic(d, &why);
+    if (s == 0) { _vansh_listen_error(why); return 0; }
+    _vansh_out("Listening on ");
+    _vansh_out(input.name);
+    _vansh_out(". Whistle up or down, sing a low note and then a high one, or hum. Ctrl-C stops.\n");
+    return s;
+}
+
+# Read the recording at `path`, or 0 after saying what is wrong with it.
+fn _vansh_source_file(path): *VanshSource {
+    var r: *VanshRecording = _vansh_recording_new();
+    var code = if (r == 0) { VANSH_RECORDING_READ } else { vansh_recording_read(path, r) };
+    if (code == 0) { return vansh_source_recording(r); }
+    _vansh_err("vansh: cannot listen to ");
+    _vansh_err(path);
+    if (code == VANSH_RECORDING_READ) { _vansh_err(": it cannot be read, or is over 256 MB\n"); }
+    elif (code == VANSH_RECORDING_KIND) { _vansh_err(": it is not a WAV file, or is cut short\n"); }
+    else { _vansh_err(": its sound must be 16- or 32-bit whole numbers at 48000 a second\n"); }
+    return 0;
+}
+
 # The exit status for what _vansh_talk returned, after saying it.
 fn _vansh_verdict(wrong): i64 {
     if (wrong < 0) { return CMDIT_EXIT_RUN; }
@@ -222,11 +459,32 @@ fn _vansh_verdict(wrong): i64 {
     return CMDIT_EXIT_RUN;
 }
 
-# The program. Returns its exit status: 0 when every sound was heard as what it was, 1 when one was not or something
-# failed, 2 for a command line it does not understand.
+# What is wrong with the options given together, or 0. Refused are those that contradict each other, one that would be
+# ignored where its user expects something of it, and writing over the recording listened to.
+fn _vansh_clash(h, o: *VanshOptions): i64 {
+    var listen = cmdit_seen(h, o.listen);
+    var hear = cmdit_seen(h, o.hear);
+    var modes = cmdit_seen(h, o.outputs) + cmdit_seen(h, o.inputs) + cmdit_seen(h, o.meter) + listen + hear;
+    if (modes > 1) { return "--outputs, --inputs, --meter, --listen and --hear do not go together"; }
+    if (cmdit_seen(h, o.unmute) == 1 && cmdit_seen(h, o.inputs) == 0) { return "--unmute goes with --inputs"; }
+    if (cmdit_seen(h, o.boost) == 1 && cmdit_seen(h, o.meter) == 0) { return "--boost goes with --meter"; }
+    if (listen == 1 && cmdit_seen(h, o.wav) == 1) { return "--listen does not go with --wav: it keeps no sound"; }
+    if (listen + hear > 0 && cmdit_seen(h, o.sound) == 1) { return "--sound does not go with --listen or --hear"; }
+    var none = cmdit_seen(h, o.wav) + cmdit_seen(h, o.sound) + cmdit_seen(h, o.card) + cmdit_seen(h, o.device);
+    if (modes > listen + hear && none > 0) {
+        return "--outputs, --inputs and --meter do not go with --wav, --sound, --card or --device";
+    }
+    if (hear == 1 && cmdit_seen(h, o.wav) == 1 && streq(cmdit_get_str(h, o.hear), cmdit_get_str(h, o.wav)) == 1) {
+        return "--wav would write over the recording --hear listens to";
+    }
+    return 0;
+}
+
+# The program. Returns its exit status: 0 when every sound it made was heard as what it was, or when it listened to the
+# end; 1 when one was heard as another or something failed; 2 for a command line it does not understand.
 fn vansh_main(): i64 {
     var h = cmdit_new("vansh");
-    var o = VanshOptions { 0, 0, 0, 0, 0, 0, 0 };
+    var o = VanshOptions { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     _vansh_flags(h, &o);
     var parsed = cmdit_parse(h);
     if (parsed == CMDIT_OK) { parsed = cmdit_require_positionals_max(h, 0); }
@@ -234,8 +492,31 @@ fn vansh_main(): i64 {
     if (parsed == CMDIT_VERSION) { cmdit_version(h, vansh_version()); return CMDIT_EXIT_OK; }
     if (parsed != CMDIT_OK) { cmdit_print_error(h); return CMDIT_EXIT_USAGE; }
 
-    if (cmdit_get_bool(h, o.outputs) == 1) { _vansh_list_outputs(vansh_outputs()); return CMDIT_EXIT_OK; }
+    var clash = _vansh_clash(h, &o);
+    if (clash != 0) {
+        _vansh_err("vansh: ");
+        _vansh_err(clash);
+        _vansh_err("\n");
+        return CMDIT_EXIT_USAGE;
+    }
 
+    if (cmdit_get_bool(h, o.outputs) == 1) { _vansh_list_outputs(vansh_outputs()); return CMDIT_EXIT_OK; }
+    if (cmdit_get_bool(h, o.inputs) == 1) {
+        return _vansh_list_inputs(vansh_inputs(), cmdit_get_bool(h, o.unmute));
+    }
+    if (cmdit_get_bool(h, o.meter) == 1) { return _vansh_meter(vansh_inputs(), cmdit_get_bool(h, o.boost)); }
+    var live = cmdit_get_bool(h, o.listen);
+    var file = cmdit_get_str(h, o.hear);
+    var input: *VanshInput = 0;
+    if (live == 1) {
+        input = _vansh_live_input(vansh_inputs());
+        if (input == 0) { return CMDIT_EXIT_RUN; }
+    }
+    var recorded: *VanshSource = 0;
+    if (file != 0) {
+        recorded = _vansh_source_file(file);
+        if (recorded == 0) { return CMDIT_EXIT_RUN; }
+    }
     var speaker = 0;
     if (cmdit_get_bool(h, o.mute) == 0) {
         var card = cmdit_get_int(h, o.card);
@@ -246,24 +527,39 @@ fn vansh_main(): i64 {
         if (speaker == 0) { _vansh_speaker_error(why); return CMDIT_EXIT_RUN; }
         _vansh_say_output(picked);
     }
-    var wrong = 0 - 1;
     var tape: *VanshTape = vansh_tape_new();
     rng_seed(cmdit_get_int(h, o.seed));
     var e: *VanshEar = 0;
     if (tape == 0) { _vansh_err("vansh: out of memory\n"); }
     else { e = _vansh_learn(VANSH_LESSON_STEPS); }
-    if (e != 0) {
+    var code = CMDIT_EXIT_RUN;
+    var whole = 0;                                   # 1 once the conversation got to its end
+    if (e != 0 && (live == 1 || file != 0)) {
+        var mic = 0;
+        if (live == 1) { recorded = _vansh_source_live(input, &mic); }
+        var answered = 0 - 1;
+        if (recorded != 0) { answered = _vansh_converse(e, recorded, tape, speaker); }
+        if (mic != 0) { vani_close(mic); }
+        if (answered >= 0) {
+            whole = 1;
+            code = CMDIT_EXIT_OK;
+            _vansh_out("Answered ");
+            fmt_int(answered);
+            _vansh_out(if (answered == 1) { " sound.\n" } else { " sounds.\n" });
+        }
+    } elif (e != 0) {
         var pick = cmdit_get_enum(h, o.sound);       # 0 is "all", then the sounds in VanshSound's order
         var first = 0;
         var last = VANSH_SOUND_COUNT - 1;
         if (pick > 0) { first = pick - 1; last = first; }
-        wrong = _vansh_talk(e, first, last, tape, speaker);
+        var wrong = _vansh_talk(e, first, last, tape, speaker);
+        if (wrong >= 0) { whole = 1; }
+        code = _vansh_verdict(wrong);
     }
     if (speaker != 0) { vansh_speaker_close(speaker); }
-    var code = _vansh_verdict(wrong);
     var path = cmdit_get_str(h, o.wav);
     if (path == 0) { return code; }
-    if (wrong < 0) {
+    if (whole == 0) {
         # Half a conversation must not replace a whole one already at that path.
         _vansh_err("vansh: ");
         _vansh_err(path);

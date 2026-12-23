@@ -1,0 +1,306 @@
+# inputs.tcyr — finding out what a sound input picks up, with pretend cards in place of vani's: src/inputs.cyr. The
+# vani_* functions defined below replace the library's, which is why the build warns of duplicates. What a real card
+# does with these calls is not tested here.
+
+include "lib/assert.cyr"
+include "lib/tyche.cyr"
+include "lib/rosnet.cyr"
+include "src/sound.cyr"
+include "src/tape.cyr"
+include "src/outputs.cyr"
+include "src/inputs.cyr"
+include "src/down.cyr"
+
+enum Pretend { HANDLE = 100; }
+
+var opens = 1;                  # 0: the device does not open
+var takes = 0;                  # the only format it takes: SND_PCM_FORMAT_*, with `lanes` channels
+var lanes = 2;
+var format = 0;                 # what it was configured with
+var asked = 0;                  # the first format it was offered
+var held = 0;                   # devices open now
+var prepared = 0;
+var most = 4800;                # frames one read gives at most
+var heard = 0;                  # frames read so far
+var fail_at = 0 - 1;            # the frame at which reading fails
+var loud: f64 = 0.0;            # the tone's height in the last channel; the others have none
+var offset: f64 = 0.0;          # and a constant on every channel
+var wander: f64 = 0.0;          # the height of a slow wave, 5 Hz, on every channel
+var click: f64 = 0.0;           # the height of the first 0.1 s
+var switch_is = 0;              # the mixer: 0 no recording switch, 1 on, 2 off
+var stuck = 0;                  # 1: the switch cannot be turned
+var gain_is = 0 - 1;
+var boost_name = "";            # what the card calls its one microphone boost
+var boost_is = 0;
+var ready = 1;                  # 0: the device cannot be prepared
+var sized = 1;                  # 0: the card takes no other buffer than its own
+var buffer = 0;                 # the buffer it was given, or 0 for its own
+var pop = 0;                    # 1: one very loud sample in the first channel, a quarter of a second into the second
+var mixers = 0;
+var writes = 0;                 # changes made to the mixer
+
+fn vani_open_capture(card, device): i64 {
+    if (opens == 0) { return vani_err_result(VANI_ERR_DEVICE_OPEN); }
+    held = held + 1;
+    heard = 0;
+    return vani_ok(HANDLE + card);
+}
+fn vani_configure_buffered(d, fmt, period, frames): i64 {
+    if (sized == 0) { return vani_err_result(VANI_ERR_HW_PARAMS); }
+    var tag, val = vani_configure(d, fmt);
+    if (is_ok(tag) == 0) { return vani_err_result(vani_err_code(val)); }
+    buffer = frames;
+    return vani_ok(d);
+}
+fn vani_configure(d, fmt): i64 {
+    buffer = 0;
+    if (asked == 0) { asked = vani_format_alsa(fmt); }
+    if (vani_format_alsa(fmt) != takes || vani_format_channels(fmt) != lanes) {
+        return vani_err_result(VANI_ERR_FORMAT_UNSUPPORTED);
+    }
+    format = fmt;
+    return vani_ok(d);
+}
+fn vani_format_get(d): i64 { return format; }
+fn vani_prepare(d): i64 {
+    prepared = prepared + 1;
+    if (ready == 0) { return vani_err_result(VANI_ERR_PREPARE); }
+    return vani_ok(d);
+}
+fn vani_close(d): i64 { held = held - 1; return 0; }
+fn vani_record(d, buf, frames): i64 {
+    if (frames > most) { frames = most; }
+    if (fail_at >= 0 && heard >= fail_at) { return vani_err_result(VANI_ERR_DISCONNECTED); }
+    var i = 0;
+    while (i < frames * lanes) {
+        var x: f64 = offset;
+        if (i % lanes == lanes - 1) {
+            # 1000 Hz: 48 frames a turn
+            var turn: f64 = 6.283185307179586 * f64_from((heard + i / lanes) % 48) / 48.0;
+            var s: f64 = f64_sin(turn);
+            x = x + loud * s;
+        }
+        if (wander > 0.0) {
+            var slow: f64 = f64_sin(6.283185307179586 * 5.0 * f64_from(heard + i / lanes) / 48000.0);
+            x = x + wander * slow;
+        }
+        if (heard + i / lanes < 4800) { x = x + click; }
+        if (pop == 1 && i % lanes == 0 && heard + i / lanes == 24000) { x = 0.9; }
+        if (takes == SND_PCM_FORMAT_S16_LE) { store16(buf + i * 2, f64_to(f64_floor(x * 32767.0 + 0.5)) & 65535); }
+        else { store32(buf + i * 4, f64_to(f64_floor(x * 2147483647.0 + 0.5)) & 4294967295); }
+        i = i + 1;
+    }
+    heard = heard + frames;
+    return vani_ok(frames);
+}
+fn vani_mixer_open(card): i64 { mixers = mixers + 1; return vani_ok(1); }
+fn vani_mixer_close(m): i64 { mixers = mixers - 1; return 0; }
+fn vani_mixer_get_mute(m, name): i64 {
+    if (switch_is == 0 || streq(name, "Capture Switch") == 0) { return vani_err_result(VANI_ERR_MIXER_ELEM); }
+    return vani_ok(switch_is - 1);
+}
+fn vani_mixer_set_mute(m, name, muted): i64 {
+    assert_streq(name, "Capture Switch", "only the recording switch is turned");
+    writes = writes + 1;
+    if (stuck == 0) { switch_is = 1 + muted; }
+    return vani_ok(0);
+}
+fn vani_mixer_get_volume(m, name): i64 {
+    if (gain_is < 0 || streq(name, "Capture Volume") == 0) { return vani_err_result(VANI_ERR_MIXER_ELEM); }
+    return vani_ok(gain_is);
+}
+fn vani_mixer_set_volume(m, name, percent): i64 {
+    writes = writes + 1;
+    if (streq(name, boost_name) == 1) { boost_is = percent; return vani_ok(0); }
+    if (streq(name, "Capture Volume") == 0) { return vani_err_result(VANI_ERR_MIXER_ELEM); }
+    gain_is = percent;
+    return vani_ok(0);
+}
+
+fn _near(got: f64, want: f64, what): i64 {
+    var gap: f64 = got - want;
+    if (gap < 0.0) { gap = 0.0 - gap; }
+    if (gap > 0.15) { print("  got ", 6); fmt_float(got, 3); print("\n", 1); }
+    return assert_eq(gap <= 0.15, 1, what);
+}
+
+fn _listen(format_code, channels, height: f64, constant: f64): *VanshInput {
+    takes = format_code;
+    lanes = channels;
+    loud = height;
+    offset = constant;
+    var mic: *VanshInput = vansh_input_new(1, 0, "Pretend");
+    vansh_input_listen(mic);
+    assert_eq(held, 0, "the input is closed again");
+    return mic;
+}
+
+fn test_levels(): i64 {
+    test_group("how loud an input is");
+    # A tone half the full height is 6.02 dB down at its peak and 9.03 dB down on average.
+    var mic: *VanshInput = _listen(SND_PCM_FORMAT_S16_LE, 2, 0.5, 0.0);
+    assert_eq(mic.why, 0, "a 16-bit stereo input is listened to");
+    _near(mic.level, 0.0 - 9.03, "its level is the louder channel's");
+    _near(mic.peak, 0.0 - 6.02, "and so is its peak");
+    mic = _listen(SND_PCM_FORMAT_S32_LE, 2, 0.5, 0.0);
+    _near(mic.level, 0.0 - 9.03, "a 32-bit input reads the same");
+    assert_eq(asked, SND_PCM_FORMAT_S32_LE, "and is what is asked for first");
+    mic = _listen(SND_PCM_FORMAT_S16_LE, 1, 0.05, 0.0);
+    _near(mic.level, 0.0 - 29.03, "a tenth of the height is 20 dB less, on one channel");
+    mic = _listen(SND_PCM_FORMAT_S32_LE, 4, 0.5, 0.0);
+    _near(mic.level, 0.0 - 9.03, "the fourth of four channels is heard");
+    mic = _listen(SND_PCM_FORMAT_S32_LE, 18, 0.5, 0.0);
+    _near(mic.level, 0.0 - 9.03, "and the last of a studio interface's eighteen");
+    mic = _listen(SND_PCM_FORMAT_S16_LE, 2, 0.0, 0.0);
+    assert_eq(mic.level <= 0.0 - 199.0, 1, "no sound at all has no level");
+    mic = _listen(SND_PCM_FORMAT_S16_LE, 2, 0.0, 0.25);
+    assert_eq(mic.level < 0.0 - 90.0, 1, "a constant is no sound");
+    mic = _listen(SND_PCM_FORMAT_S16_LE, 2, 0.05, 0.25);
+    _near(mic.level, 0.0 - 29.03, "nor does it add to one");
+    wander = 0.25;
+    mic = _listen(SND_PCM_FORMAT_S32_LE, 2, 0.05, 0.0);
+    wander = 0.0;
+    _near(mic.level, 0.0 - 29.03, "a slow wander five times as high does not count");
+    click = 0.4;
+    mic = _listen(SND_PCM_FORMAT_S16_LE, 2, 0.05, 0.0);
+    click = 0.0;
+    _near(mic.peak, 0.0 - 26.02, "the click an input opens with is not counted");
+    most = 700;
+    mic = _listen(SND_PCM_FORMAT_S16_LE, 2, 0.5, 0.0);
+    most = 4800;
+    _near(mic.level, 0.0 - 9.03, "short reads are put together");
+    assert_eq(heard, 60000, "a second and a quarter is recorded");
+    assert_eq(buffer, 16384, "and the card keeps a third of a second for a program that is busy");
+    sized = 0;
+    mic = _listen(SND_PCM_FORMAT_S16_LE, 2, 0.5, 0.0);
+    sized = 1;
+    _near(mic.level, 0.0 - 9.03, "one that has only its own buffer is listened to as well");
+    assert_eq(buffer, 0, "with that");
+    return 0;
+}
+
+fn test_samples(): i64 {
+    test_group("samples and channels");
+    var pcm = alloc(8);
+    store16(pcm, 32768);
+    var x: f64 = vansh_mic_sample(pcm, 0, 16);
+    assert_eq(x == 0.0 - 1.0, 1, "the lowest 16-bit sample is -1");
+    store32(pcm, 2147483648);
+    x = vansh_mic_sample(pcm, 0, 32);
+    assert_eq(x == 0.0 - 1.0, 1, "and so is the lowest 32-bit one");
+    x = vansh_decibels(0.00001);
+    _near(x, 0.0 - 100.0, "what is very faint has a level");
+
+    # The channel to listen to: the one with the most sound, not the one with the loudest pop.
+    takes = SND_PCM_FORMAT_S16_LE;
+    lanes = 2;
+    loud = 0.05;
+    offset = 0.0;
+    pop = 1;
+    var why = 0;
+    var d = vansh_mic_open(1, 0, &why);
+    var sound = alloc(48000 * 4);
+    vansh_mic_read(d, sound, 48000);
+    pop = 0;
+    vani_close(d);
+    var m: *VanshLoudness = vansh_loudness_new(2, 16);
+    vansh_loudness_add(m, sound, 48000);
+    assert_eq(vansh_loudness_channel(m), 1, "one pop does not make a channel the microphone's");
+    # And not one that only stands at a constant.
+    var i = 0;
+    while (i < 48000) { store16(sound + i * 4, 16000); i = i + 1; }
+    m = vansh_loudness_new(2, 16);
+    vansh_loudness_add(m, sound, 48000);
+    assert_eq(vansh_loudness_channel(m), 1, "nor does a constant, from its first sample on");
+    return 0;
+}
+
+fn test_troubles(): i64 {
+    test_group("an input that does not work");
+    opens = 0;
+    var mic: *VanshInput = _listen(SND_PCM_FORMAT_S16_LE, 2, 0.5, 0.0);
+    opens = 1;
+    assert_eq(mic.why, VANI_ERR_DEVICE_OPEN, "one that does not open says so");
+    mic = _listen(SND_PCM_FORMAT_S16_LE, 33, 0.5, 0.0);
+    assert_eq(mic.why, VANI_ERR_FORMAT_UNSUPPORTED, "nor one that takes no format vansh has");
+    ready = 0;
+    mic = _listen(SND_PCM_FORMAT_S16_LE, 2, 0.5, 0.0);
+    ready = 1;
+    assert_eq(mic.why, VANI_ERR_PREPARE, "one that cannot start says so");
+    most = 0;
+    mic = _listen(SND_PCM_FORMAT_S16_LE, 2, 0.5, 0.0);
+    most = 4800;
+    assert_eq(mic.why, VANI_ERR_READ, "and one that gives nothing is given up on");
+    fail_at = 30000;
+    mic = _listen(SND_PCM_FORMAT_S16_LE, 2, 0.5, 0.0);
+    fail_at = 0 - 1;
+    assert_eq(mic.why, VANI_ERR_DISCONNECTED, "one pulled out half way says so");
+    assert_eq(mic.level <= 0.0 - 199.0, 1, "and gives no level");
+    return 0;
+}
+
+fn _mix(device, switch_now, gain_now, unmute): *VanshInput {
+    switch_is = switch_now;
+    gain_is = gain_now;
+    writes = 0;
+    var mic: *VanshInput = vansh_input_new(1, device, "Pretend");
+    vansh_input_mixer(mic, unmute);
+    assert_eq(mixers, 0, "the mixer is closed again");
+    return mic;
+}
+
+fn test_mixer(): i64 {
+    test_group("the recording switch");
+    var mic: *VanshInput = _mix(0, 2, 0, 0);
+    assert_eq(mic.muted, 1, "recording that is off is seen");
+    assert_eq(mic.gain, 0, "with its gain");
+    assert_eq(writes, 0, "and nothing is changed without being asked");
+    mic = _mix(0, 2, 0, 1);
+    assert_eq(mic.muted, 0, "asked, it is turned on");
+    assert_eq(mic.gain, VANSH_GAIN, "and a gain of 0 is raised");
+    mic = _mix(0, 2, 25, 1);
+    assert_eq(mic.gain, 25, "a gain somebody chose stays");
+    mic = _mix(0, 1, 0, 1);
+    assert_eq(writes, 0, "recording that is on is left alone");
+    mic = _mix(0, 0, 0 - 1, 1);
+    assert_eq(mic.muted, 0, "a card with no switch is not muted");
+    assert_eq(mic.gain, 0 - 1, "and has no gain to show");
+    mic = _mix(2, 2, 0, 1);
+    assert_eq(writes, 0, "a second recorder's switch is not device 0's");
+    gain_is = 30;
+    var names: i64[4];
+    names[0] = "Mic Boost Volume";
+    names[1] = "Rear Mic Boost Volume";
+    names[2] = "Internal Mic Boost Volume";
+    names[3] = "Headset Mic Boost Volume";
+    var i = 0;
+    while (i < 4) {
+        boost_name = names[i];
+        boost_is = 0;
+        assert_eq(vansh_input_boost(1), 1, "a card's one boost is turned");
+        assert_eq(boost_is, 100, "all the way up");
+        i = i + 1;
+    }
+    assert_eq(gain_is, 30, "and its gain is left alone");
+    boost_name = "";
+    assert_eq(vansh_input_boost(1), 0, "a card without one says so");
+    assert_eq(mixers, 0, "and the mixer is closed");
+    stuck = 1;
+    mic = _mix(0, 2, 25, 1);
+    stuck = 0;
+    assert_eq(mic.muted, 1, "a switch that will not turn is still off");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_levels();
+    test_samples();
+    test_troubles();
+    test_mixer();
+    var failures = assert_summary();
+    if (failures > 100) { failures = 100; }
+    return failures;
+}
+fn _entry(): i64 { var r = main(); sys_exit_group(r); return 0; }
+_entry();

@@ -74,18 +74,18 @@ fn vansh_tape_silence(t: *VanshTape, frames): i64 {
     return 0;
 }
 
-# Add a clip (VANSH_CLIP_LEN samples at 8 kHz), with straight lines between its samples. A steady tone sounds louder
+# Add a clip (len samples at 8 kHz), with straight lines between its samples. A steady tone sounds louder
 # than speech with the same peak, so it goes on at a tenth of its level: about the average power of the speech below.
 # 0, or -1 when there is no memory.
-fn vansh_tape_clip(t: *VanshTape, wave): i64 {
-    var total = VANSH_CLIP_LEN * VANSH_RESAMPLE;
+fn vansh_tape_clip(t: *VanshTape, wave, len): i64 {
+    var total = len * VANSH_RESAMPLE;
     if (_vansh_tape_reserve(t, total) < 0) { return 0 - 1; }
     var i = 0;
     while (i < total) {
         var at = i / VANSH_RESAMPLE;
         var here: f64 = load64(wave + at * 8);
         var next: f64 = here;
-        if (at + 1 < VANSH_CLIP_LEN) { next = load64(wave + (at + 1) * 8); }
+        if (at + 1 < len) { next = load64(wave + (at + 1) * 8); }
         var part: f64 = f64_from(i % VANSH_RESAMPLE) / f64_from(VANSH_RESAMPLE);
         var level: f64 = 0.1;
         var edge = i;

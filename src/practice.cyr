@@ -1,0 +1,503 @@
+# practice.cyr — the sounds vansh practises on, to tell the four it knows from everything else.
+#
+# None is a recording: each clip is made on the spot, and no two are alike. They vary as a mouth, a room and a
+# microphone do: whistled or sung, slow or quick, one note fainter than the other, with breath, an echo and hiss. Most
+# of the sounds that have no reply are near misses: a steady whistle, a high note and then a low one, a tune, speech.
+# The randomness is tyche's stream: after rng_seed(n) the clips that follow are the same on every run.
+
+enum VanshPractice {
+    VANSH_CLIP_LEAST = 1500;    # samples in the shortest clip: 0.19 s
+    VANSH_CLIP_LONG  = 8000;    # and in the longest: 1 s. The ear looks at longer sounds as if they were shorter
+}
+
+enum VanshOther {               # what else there is to hear
+    VANSH_OTHER_WHISTLE = 0;    # one steady whistled note
+    VANSH_OTHER_DOWN    = 1;    # a high note, then a low one
+    VANSH_OTHER_TURN    = 2;    # a slide up and down again, or down and up
+    VANSH_OTHER_TUNE    = 3;    # three to five notes
+    VANSH_OTHER_SPEECH  = 4;
+    VANSH_OTHER_NOISE   = 5;    # a burst of it: a breath, a door
+    VANSH_OTHER_KNOCK   = 6;    # one on something that rings
+}
+
+enum VanshTables {
+    VANSH_CYCLE    = 4096;      # samples in one turn of a voice
+    VANSH_VOICES   = 16;        # voices; the first is a bare sine, a whistle
+    VANSH_NOISE    = 65536;     # samples of noise
+    VANSH_SPEECHES = 12;        # sentences to practise on
+    VANSH_NOTES    = 8;         # notes a clip can have
+}
+
+var _vansh_voices = 0;          # f64[VANSH_VOICES * VANSH_CYCLE]
+var _vansh_white = 0;           # f64[VANSH_NOISE], sigma 1
+var _vansh_pink = 0;            # the same with less of it the higher the pitch, as a microphone's hiss has
+var _vansh_white_power = 0;     # f64[VANSH_BINS]: their power at each pitch
+var _vansh_pink_power = 0;
+var _vansh_speeches: i64[12];   # each sentence at 8 kHz, once vansh_sound_init made them
+var _vansh_speech_len: i64[12];
+
+# The clip being made, note by note.
+var _vansh_notes = 0;           # how many
+var _vansh_note_end: i64[8];    # the sample each ends at
+var _vansh_note_from: i64[8];   # its pitch in Hz (f64) at its start; 0 is silence
+var _vansh_note_to: i64[8];     # and at its end
+var _vansh_note_level: i64[8];  # and how loud it is (f64)
+
+# A uniform draw from [lo, hi).
+fn _vansh_between(lo: f64, hi: f64): f64 {
+    var u: f64 = rng_uniform();
+    return lo + (hi - lo) * u;
+}
+
+# A draw from [lo, hi) with as many below their geometric mean as above: for pitches, levels and lengths.
+fn _vansh_about(lo: f64, hi: f64): f64 {
+    var x: f64 = _vansh_between(f64_ln(lo), f64_ln(hi));
+    return f64_exp(x);
+}
+
+# A whole number from 0 to n - 1.
+fn _vansh_pick(n): i64 { return (rng_u64() >> 1) % n; }
+
+# n samples of the noise `table`, from a random place in it.
+fn _vansh_some(table, n): i64 { return table + _vansh_pick(VANSH_NOISE - n) * 8; }
+
+# The mean power of a noise at each pitch.
+fn _vansh_noise_power(table): i64 {
+    var out = t_alloc(VANSH_BINS);
+    var i = 0;
+    while (i < 500) {
+        _vansh_spectra(table + i * 1040, table + i * 1040);
+        t_add_into(out, _vansh_power, VANSH_BINS);
+        i = i + 1;
+    }
+    t_scale(out, VANSH_BINS, f64_div(1.0, 500.0));
+    return out;
+}
+
+# Make the tables, once. Returns 0; when the sentences could not be spoken, shabda's error code, or -1 for no voice.
+fn vansh_sound_init(): i64 {
+    if (_vansh_pink_power != 0) { return 0; }
+    _vansh_features_init();
+    _vansh_voices = t_alloc(VANSH_VOICES * VANSH_CYCLE);
+    var v = 0;
+    while (v < VANSH_VOICES) {
+        # Up to six overtones. Any of them may be stronger than the lowest, which small microphones lose.
+        var tilt: f64 = _vansh_between(0.0, 2.5);
+        var k = 1;
+        while (k <= 6) {
+            var fall: f64 = f64_pow(f64_from(k), 0.0 - tilt);
+            var part: f64 = _vansh_between(0.0, 1.5) * fall;
+            if (k == 1) { part = _vansh_between(0.2, 1.0); }
+            if (v == 0) { part = if (k == 1) { 1.0 } else { 0.0 }; }
+            var i = 0;
+            while (i < VANSH_CYCLE) {
+                var turn: f64 = 6.283185307179586 * f64_from(i * k % VANSH_CYCLE) / f64_from(VANSH_CYCLE);
+                var at = _vansh_voices + (v * VANSH_CYCLE + i) * 8;
+                var s: f64 = load64(at);
+                s = s + part * f64_sin(turn);
+                store64(at, s);
+                i = i + 1;
+            }
+            k = k + 1;
+        }
+        v = v + 1;
+    }
+    _vansh_white = t_alloc(VANSH_NOISE);
+    t_randn(_vansh_white, VANSH_NOISE, 1.0);
+    # Paul Kellet's filter: three one-pole low-passes whose sum falls by 3 dB an octave.
+    _vansh_pink = t_alloc(VANSH_NOISE);
+    var low: f64 = 0.0;
+    var mid: f64 = 0.0;
+    var high: f64 = 0.0;
+    var sum: f64 = 0.0;
+    var n = 0;
+    while (n < VANSH_NOISE) {
+        var w: f64 = load64(_vansh_white + (n + 7919) % VANSH_NOISE * 8);
+        low = 0.99765 * low + w * 0.0990460;
+        mid = 0.96300 * mid + w * 0.2965164;
+        high = 0.57000 * high + w * 1.0526913;
+        var y: f64 = low + mid + high + w * 0.1848;
+        store64(_vansh_pink + n * 8, y);
+        sum = sum + y * y;
+        n = n + 1;
+    }
+    t_scale(_vansh_pink, VANSH_NOISE, f64_div(1.0, f64_sqrt(sum / f64_from(VANSH_NOISE))));
+    var why = _vansh_speeches_init();
+    if (why != 0) { return why; }
+    _vansh_white_power = _vansh_noise_power(_vansh_white);
+    _vansh_pink_power = _vansh_noise_power(_vansh_pink);
+    return 0;
+}
+
+# Speak the sentences to practise on, in two voices. Returns as vansh_sound_init does.
+fn _vansh_speeches_init(): i64 {
+    var says: i64[6];
+    says[0] = "Hello there, how are you today?";
+    says[1] = "The weather is fine and the road is long.";
+    says[2] = "Please open the window before dinner.";
+    says[3] = "I think we should go now.";
+    says[4] = "What time does the music start?";
+    says[5] = "No, that is not what I meant.";
+    if (vansh_voice_init() < 0) { return 0 - 1; }
+    var i = 0;
+    while (i < VANSH_SPEECHES) {
+        var why = 0;
+        var person = if (i < 6) { svara_voice_new_male() } else { svara_voice_new_female() };
+        var speech = _vansh_say_as(says[i % 6], person, &why);
+        if (speech == 0) { return why; }
+        var d: *VanshDown = vansh_down_new();
+        var from = t_alloc(VANSH_DOWN_MOST);
+        var all = vec_len(speech);
+        var out = t_alloc(all / VANSH_RESAMPLE + 1);
+        var at = 0;
+        var made = 0;
+        while (at < all) {
+            var n = 0;
+            while (n < VANSH_DOWN_MOST && at < all) {
+                store64(from + n * 8, vec_get(speech, at));
+                n = n + 1;
+                at = at + 1;
+            }
+            made = made + vansh_down_take(d, from, n, out + made * 8);
+        }
+        _vansh_speeches[i] = out;
+        _vansh_speech_len[i] = made;
+        i = i + 1;
+    }
+    return 0;
+}
+
+# --- notes ---
+
+# Add a note that ends at sample `end` and slides from `from` to `to` Hz.
+fn _vansh_note(end, from: f64, to: f64): i64 {
+    _vansh_note_end[_vansh_notes] = end;
+    _vansh_note_from[_vansh_notes] = from;
+    _vansh_note_to[_vansh_notes] = to;
+    _vansh_note_level[_vansh_notes] = 1.0;
+    _vansh_notes = _vansh_notes + 1;
+    return 0;
+}
+
+# Two pitches at least `least` times apart, the low one at *low and the high one at *high: sung when `sung` is 1,
+# whistled otherwise. Close ones are as frequent as far ones, because few people whistle an octave.
+fn _vansh_pitches(sung, least: f64, low, high): i64 {
+    var ratio: f64 = _vansh_about(least, if (_vansh_pick(2) == 0) { 1.8 } else { 4.0 });
+    var f: f64 = 0.0;
+    if (sung == 1) { f = _vansh_about(85.0, 1000.0 / ratio); if (f > 320.0) { f = _vansh_about(85.0, 320.0); } }
+    else { f = _vansh_about(450.0, 3500.0 / ratio); }
+    store64(low, f);
+    store64(high, f * ratio);
+    return 0;
+}
+
+# Two notes of steady pitch over `body` samples from `lead` on, with a pause of up to a quarter of that between them.
+# Neither is shorter than a sixth of it or 75 ms, and either may be the fainter, by up to 8 dB.
+fn _vansh_pair(lead, body, first: f64, second: f64): i64 {
+    var least = 60000 / body;
+    if (least < 17) { least = 17; }
+    if (least > 45) { least = 45; }
+    var share = least + _vansh_pick(101 - 2 * least);
+    var pause = _vansh_pick(25);
+    if (share + pause > 100 - least) { pause = 100 - least - share; }
+    var end = lead + body * share / 100;
+    _vansh_note(end, first, first);
+    if (pause > 0) { _vansh_note(end + body * pause / 100, 0.0, 0.0); }
+    _vansh_note(lead + body, second, second);
+    var faint = if (_vansh_pick(2) == 0) { 1 } else { _vansh_notes - 1 };
+    _vansh_note_level[faint] = _vansh_about(0.4, 1.0);
+    return 0;
+}
+
+# A slide over `body` samples from `lead` on. It may rest for up to a quarter of it at either end.
+fn _vansh_slide(lead, body, from: f64, to: f64): i64 {
+    _vansh_note(lead + _vansh_pick(body / 4), from, from);
+    _vansh_note(lead + body - _vansh_pick(body / 4), from, to);
+    _vansh_note(lead + body, to, to);
+    return 0;
+}
+
+# Three to five whistled notes, each at least a fifth higher or lower than the one before.
+fn _vansh_tune(lead, body): i64 {
+    var count = 3 + _vansh_pick(3);
+    var last: f64 = 1.0;
+    var i = 1;
+    while (i <= count) {
+        var f: f64 = _vansh_about(200.0, 3000.0);
+        if (f / last < 1.5 && last / f < 1.5) { continue; }
+        _vansh_note(lead + body * i / count, f, f);
+        _vansh_note_level[_vansh_notes - 1] = _vansh_about(0.25, 1.0);
+        last = f;
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Sing the notes, in one voice that turns into another, or whistle them. What differs from one person and one time to
+# the next is drawn here: how a slide speeds up or slows down, how it starts, vibrato, breath, soft edges, and a level
+# that wavers.
+fn _vansh_sing(wave, len, sung): i64 {
+    var voice = _vansh_voices;
+    var later = _vansh_voices;
+    if (sung == 1) {
+        voice = _vansh_voices + _vansh_pick(VANSH_VOICES) * VANSH_CYCLE * 8;
+        later = _vansh_voices + _vansh_pick(VANSH_VOICES) * VANSH_CYCLE * 8;
+    }
+    var curve: f64 = _vansh_about(0.4, 2.5);
+    var scoop: f64 = if (_vansh_pick(2) == 0) { _vansh_between(-0.12, 0.12) } else { 0.0 };
+    var vibrato: f64 = _vansh_between(0.0, 0.02);
+    var waver: f64 = _vansh_between(0.0, 0.3);
+    var slow: f64 = _vansh_between(1.5, 7.0) * 6.283185307179586 / f64_from(VANSH_CLIP_RATE);
+    var lean: f64 = _vansh_between(-1.0, 1.0);
+    var breath: f64 = _vansh_about(0.005, 0.15);
+    var air = _vansh_some(_vansh_white, len);
+    # The level goes this part of the way to the note's in 16 samples: all of it takes 5 to 60 ms.
+    var edge: f64 = _vansh_about(0.05, 0.5);
+    var fade: f64 = _vansh_between(0.01, 0.2) * f64_from(len);
+    var level: f64 = 0.0;
+    var gain: f64 = 0.0;
+    var phase: f64 = 0.0;
+    var pitch: f64 = 0.0;
+    var note = 0;
+    var start = 0;
+    var i = 0;
+    while (i < len) {
+        # Pitch and level are set every 16 samples; between those the level moves in a straight line.
+        while (note < _vansh_notes - 1 && i >= _vansh_note_end[note]) {
+            start = _vansh_note_end[note];
+            note = note + 1;
+        }
+        var part: f64 = f64_from(i) / f64_from(len);
+        var through: f64 = f64_from(i - start + 1) / f64_from(_vansh_note_end[note] - start + 1);
+        if (through > 1.0) { through = 1.0; }
+        var from: f64 = _vansh_note_from[note];
+        var to: f64 = _vansh_note_to[note];
+        var loud: f64 = _vansh_note_level[note];
+        if (from == 0.0) { loud = 0.0; }
+        else {
+            var sway: f64 = f64_sin(slow * 0.8 * f64_from(i));
+            var gone: f64 = f64_pow(through, curve);
+            pitch = (from + (to - from) * gone) * (1.0 + vibrato * sway);
+            pitch = pitch * (1.0 + scoop * f64_exp((0.0 - 14.0) * part));
+        }
+        level = level + (loud - level) * edge;
+        var wave_of: f64 = f64_sin(slow * f64_from(i));
+        var next: f64 = level * (1.0 + waver * wave_of) * f64_exp(lean * part);
+        var left: f64 = f64_from(len - i - 16) / fade;
+        if (left < 0.0) { left = 0.0; }
+        if (left < 1.0) { next = next * left; }
+        var climb: f64 = (next - gain) / 16.0;
+        var step: f64 = pitch * f64_from(VANSH_CYCLE) / f64_from(VANSH_CLIP_RATE);
+        var stop = i + 16;
+        if (stop > len) { stop = len; }
+        while (i < stop) {
+            var at = f64_to(phase) % VANSH_CYCLE;
+            var a: f64 = load64(voice + at * 8);
+            var b: f64 = load64(later + at * 8);
+            var puff: f64 = load64(air + i * 8);
+            gain = gain + climb;
+            store64(wave + i * 8, (a + (b - a) * part + breath * puff) * gain);
+            phase = phase + step;
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+# --- what is not sung ---
+
+# A burst of noise that goes on for a while and dies away.
+fn _vansh_burst(wave, len): i64 {
+    var mix: f64 = _vansh_between(0.05, 1.0);        # the less, the duller
+    var keep: f64 = 1.0 - _vansh_about(0.0002, 0.02);
+    var hold = _vansh_pick(len);
+    var from = _vansh_some(_vansh_white, len);
+    var y: f64 = 0.0;
+    var height: f64 = 1.0;
+    var i = 0;
+    while (i < len) {
+        var n: f64 = load64(from + i * 8);
+        y = y + (n - y) * mix;
+        if (i > hold) { height = height * keep; }
+        store64(wave + i * 8, y * height);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Add an echo: wave[i] += g * wave[i - back], where every sample is taken as it was before.
+fn _vansh_echo(wave, len, back, g: f64): i64 {
+    var i = len - 1;
+    while (i >= back) {
+        var x: f64 = load64(wave + i * 8);
+        var y: f64 = load64(wave + (i - back) * 8);
+        store64(wave + i * 8, x + g * y);
+        i = i - 1;
+    }
+    return 0;
+}
+
+# A knock: a click and up to four tones that die away, sometimes twice.
+fn _vansh_knock(wave, len): i64 {
+    var from = _vansh_some(_vansh_white, len);
+    var height: f64 = _vansh_about(0.1, 2.0);
+    var keep: f64 = 1.0 - f64_div(1.0, _vansh_about(10.0, 200.0));
+    var i = 0;
+    while (i < len) {
+        var n: f64 = load64(from + i * 8);
+        store64(wave + i * 8, n * height);
+        height = height * keep;
+        i = i + 1;
+    }
+    var tones = 2 + _vansh_pick(3);
+    while (tones > 0) {
+        height = _vansh_between(0.2, 1.0);
+        keep = 1.0 - f64_div(1.0, _vansh_about(60.0, 600.0));
+        var step: f64 = _vansh_about(90.0, 3000.0) * 6.283185307179586 / f64_from(VANSH_CLIP_RATE);
+        i = 0;
+        while (i < len && height > 0.001) {
+            var x: f64 = load64(wave + i * 8);
+            var s: f64 = f64_sin(step * f64_from(i));
+            store64(wave + i * 8, x + height * s);
+            height = height * keep;
+            i = i + 1;
+        }
+        tones = tones - 1;
+    }
+    if (_vansh_pick(3) == 0) { _vansh_echo(wave, len, len / 5 + _vansh_pick(len / 2), _vansh_between(0.4, 1.0)); }
+    return 0;
+}
+
+# A piece of one of the sentences, at least 0.4 s of it: less can be one vowel, which is a hum. Returns its length.
+fn _vansh_talk_piece(wave, len): i64 {
+    if (len < 3200) { len = 3200; }
+    var i = _vansh_pick(VANSH_SPEECHES);
+    memcpy(wave, _vansh_speeches[i] + _vansh_pick(_vansh_speech_len[i] - len) * 8, len * 8);
+    return len;
+}
+
+# --- clips ---
+
+# Which of the other sounds comes next. Near misses are the more frequent.
+fn _vansh_other(): i64 {
+    var i = _vansh_pick(14);
+    if (i < 3) { return VANSH_OTHER_WHISTLE; }
+    if (i < 6) { return VANSH_OTHER_DOWN; }
+    if (i < 8) { return VANSH_OTHER_TURN; }
+    if (i < 10) { return VANSH_OTHER_TUNE; }
+    if (i < 12) { return VANSH_OTHER_SPEECH; }
+    if (i < 13) { return VANSH_OTHER_NOISE; }
+    return VANSH_OTHER_KNOCK;
+}
+
+# Lay out the notes of a sound of `kind`, or of the other sound `other`, over `body` samples from `lead` on: whistled,
+# or sung when `sung` is 1.
+fn _vansh_compose(kind, other, lead, body, sung): i64 {
+    var low: f64 = 0.0;
+    var high: f64 = 0.0;
+    # Sung notes closer than a fifth are one or two bands apart in the ear's picture, and look like a hum.
+    _vansh_pitches(sung, if (sung == 1) { 1.5 } else { 1.3 }, &low, &high);
+    _vansh_notes = 0;
+    _vansh_note(lead, 0.0, 0.0);
+    if (kind == VANSH_SOUND_RISING) { return _vansh_slide(lead, body, low, high); }
+    if (kind == VANSH_SOUND_FALLING) { return _vansh_slide(lead, body, high, low); }
+    if (kind == VANSH_SOUND_TWO) { return _vansh_pair(lead, body, low, high); }
+    if (other == VANSH_OTHER_DOWN) { return _vansh_pair(lead, body, high, low); }
+    if (other == VANSH_OTHER_TUNE) { return _vansh_tune(lead, body); }
+    if (other == VANSH_OTHER_TURN) {
+        var top = lead + body * (30 + _vansh_pick(40)) / 100;
+        if (_vansh_pick(2) == 0) {
+            _vansh_note(top, low, high);
+            return _vansh_note(lead + body, high, low);
+        }
+        _vansh_note(top, high, low);
+        return _vansh_note(lead + body, low, high);
+    }
+    # One note, hummed or whistled, that may drift a little.
+    var pitch: f64 = 0.0;
+    if (kind == VANSH_SOUND_HUM) { pitch = _vansh_about(85.0, 600.0); }
+    else { pitch = _vansh_about(900.0, 3400.0); }
+    return _vansh_note(lead + body, pitch, pitch * _vansh_between(0.95, 1.05));
+}
+
+# Make one clip of `kind` in `wave` (f64[VANSH_CLIP_LONG]), its loudest sample 1. Returns its length, or -1 for a number
+# that is no kind, with the wave untouched. vansh_sound_init comes first.
+fn vansh_sound_make(kind, wave): i64 {
+    if (kind < 0 || kind >= VANSH_SOUND_KINDS) { return 0 - 1; }
+    var other = 0 - 1;
+    if (kind == VANSH_SOUND_OTHER) { other = _vansh_other(); }
+    var len = f64_to(_vansh_about(f64_from(VANSH_CLIP_LEAST), f64_from(VANSH_CLIP_LONG)));
+    if (other == VANSH_OTHER_TUNE && len < 2800) { len = 2800; }
+    if (other == VANSH_OTHER_NOISE) { _vansh_burst(wave, len); }
+    elif (other == VANSH_OTHER_KNOCK) { _vansh_knock(wave, len); }
+    elif (other == VANSH_OTHER_SPEECH) { len = _vansh_talk_piece(wave, len); }
+    else {
+        var sung = if (_vansh_pick(5) < 2) { 1 } else { 0 };
+        if (kind == VANSH_SOUND_HUM) { sung = 1; }
+        if (other == VANSH_OTHER_WHISTLE || other == VANSH_OTHER_TUNE) { sung = 0; }
+        var lead = _vansh_pick(len / 12);
+        _vansh_compose(kind, other, lead, len - lead - _vansh_pick(len / 12), sung);
+        _vansh_sing(wave, len, sung);
+    }
+    _vansh_peak(wave, len);
+    return len;
+}
+
+# Make a clear example of one of the four sounds in `wave`: 0.6 s, with pitches well apart and neither note faint.
+# Returns its length, or -1 for a number that is none of them, with the wave untouched. vansh_sound_init comes first.
+fn vansh_sound_example(kind, wave): i64 {
+    if (kind < 0 || kind >= VANSH_SOUND_COUNT) { return 0 - 1; }
+    var len = 4800;
+    var low: f64 = _vansh_about(500.0, 800.0);
+    var high: f64 = low * _vansh_about(2.0, 2.5);
+    _vansh_notes = 0;
+    if (kind == VANSH_SOUND_RISING) { _vansh_note(len, low, high); }
+    elif (kind == VANSH_SOUND_FALLING) { _vansh_note(len, high, low); }
+    elif (kind == VANSH_SOUND_TWO) {
+        _vansh_note(len * 45 / 100, low, low);
+        _vansh_note(len * 55 / 100, 0.0, 0.0);
+        _vansh_note(len, high, high);
+    } else { _vansh_note(len, low * 0.3, low * 0.3); }
+    _vansh_sing(wave, len, if (kind == VANSH_SOUND_HUM) { 1 } else { 0 });
+    _vansh_peak(wave, len);
+    return len;
+}
+
+# Put a clip into a room: an echo, and hiss from hardly any to as loud as the clip. The hiss's power at each pitch goes
+# to `room` (f64[VANSH_BINS]), as the gate would have learned it.
+fn vansh_sound_room(wave, len, room): i64 {
+    if (_vansh_pick(4) != 0) {
+        var strength: f64 = _vansh_about(0.02, 0.3);
+        var last: f64 = _vansh_between(400.0, 2400.0);
+        var i = 0;
+        while (i < 12) {
+            var back: f64 = _vansh_between(20.0, last);
+            var g: f64 = strength * f64_exp((0.0 - 3.0) * back / last);
+            if (_vansh_pick(2) == 0) { g = 0.0 - g; }
+            _vansh_echo(wave, len, f64_to(back), g);
+            i = i + 1;
+        }
+    }
+    var level: f64 = _vansh_about(0.004, 1.5);
+    var share: f64 = _vansh_between(0.0, 1.0);
+    var pink: f64 = level * f64_sqrt(share);
+    var white: f64 = level * f64_sqrt(1.0 - share);
+    var from = _vansh_some(_vansh_pink, len);
+    var also = _vansh_some(_vansh_white, len);
+    var k = 0;
+    while (k < len) {
+        var x: f64 = load64(wave + k * 8);
+        var p: f64 = load64(from + k * 8);
+        var w: f64 = load64(also + k * 8);
+        store64(wave + k * 8, x + pink * p + white * w);
+        k = k + 1;
+    }
+    k = 0;
+    while (k < VANSH_BINS) {
+        var pp: f64 = load64(_vansh_pink_power + k * 8);
+        var wp: f64 = load64(_vansh_white_power + k * 8);
+        store64(room + k * 8, pp * pink * pink + wp * white * white);
+        k = k + 1;
+    }
+    return 0;
+}

@@ -1,0 +1,219 @@
+# live.tcyr — the live loop: a microphone and a speaker in one room, both pretend. What the speaker plays, the
+# microphone hears, and time passes while it plays, as in a real room. The vani_* functions defined below replace the
+# library's, which is why the build warns of duplicates. What a real card does with these calls is not tested here.
+
+include "lib/assert.cyr"
+include "lib/tyche.cyr"
+include "lib/rosnet.cyr"
+include "lib/hisab.cyr"
+include "lib/goonj.cyr"
+include "lib/naad.cyr"
+include "lib/svara.cyr"
+include "lib/varna.cyr"
+include "lib/shabdakosh.cyr"
+include "lib/shabda.cyr"
+include "lib/cmdit.cyr"
+include "src/sound.cyr"
+include "src/features.cyr"
+include "src/reply.cyr"
+include "src/tape.cyr"
+include "src/voice.cyr"
+include "src/down.cyr"
+include "src/practice.cyr"
+include "src/conv.cyr"
+include "src/ear.cyr"
+include "src/outputs.cyr"
+include "src/speaker.cyr"
+include "src/inputs.cyr"
+include "src/gate.cyr"
+include "src/recording.cyr"
+include "src/listen.cyr"
+include "src/turn.cyr"
+include "src/cli.cyr"
+
+enum Room {
+    MIC = 1;
+    SPEAKER = 2;
+    ROOM_LEN = 2880000;         # frames: 60 s
+}
+
+var format = 0;                 # both cards': 48 kHz, 2 channels, 16 bits
+var air = 0;                    # i16[ROOM_LEN]: what there is to hear in the room
+var now = 0;                    # the frame it is
+var taken = 0;                  # the microphone's sound is taken up to here
+var ends = 0;                   # the microphone is pulled out at this frame
+var stopped = 0;                # 1 between drop and prepare, when nothing is recorded
+var starts = 0;                 # streams the speaker started
+var lost = 0;                   # frames the microphone recorded that were never taken
+var deaf = 0;                   # 1 when the speaker is too far away for the microphone
+var fail_again = 0;             # 1 when the microphone cannot be started again
+var began = 0;                  # the frame the microphone was last started at
+var hum = 0;                    # 1 when its converter gives a tone for the first 0.2 s after that
+var played = 0;                 # frames given to the speaker
+var drains = 0;                 # and how often it was waited for
+var memory: i64[64];            # memory in use at the start of each stream
+
+fn vani_format_get(d): i64 { return format; }
+
+# Two channels, the second silent.
+fn vani_record(d, pcm, frames): i64 {
+    if (stopped == 1 || d != MIC) { return vani_err_result(VANI_ERR_READ); }
+    if (frames > 1000) { frames = 1000; }            # a card gives what it has
+    if (taken + frames > ends) { return vani_err_result(VANI_ERR_DISCONNECTED); }
+    var i = 0;
+    while (i < frames) {
+        store16(pcm + i * 4, load16(air + (taken + i) * 2));
+        if (hum == 1 && taken + i < began + 9600) { store16(pcm + i * 4, _whistled(taken + i)); }
+        store16(pcm + i * 4 + 2, 0);
+        i = i + 1;
+    }
+    taken = taken + frames;
+    if (taken > now) { now = taken; }
+    return vani_ok(frames);
+}
+
+fn vani_drop(d): i64 {
+    if (d == MIC) { stopped = 1; lost = lost + now - taken; }
+    return vani_ok(d);
+}
+
+fn vani_prepare(d): i64 {
+    if (d == SPEAKER) {
+        if (starts < 64) { memory[starts] = alloc_used(); }
+        starts = starts + 1;
+        return vani_ok(d);
+    }
+    if (fail_again == 1) { return vani_err_result(VANI_ERR_PREPARE); }
+    stopped = 0;
+    taken = now;
+    began = now;
+    return vani_ok(d);
+}
+
+fn vani_play(d, pcm, frames): i64 {
+    played = played + frames;
+    var i = 0;
+    while (i < frames && now < ROOM_LEN) {
+        if (deaf == 0) { store16(air + now * 2, load16(pcm + i * 4)); }
+        now = now + 1;
+        i = i + 1;
+    }
+    return vani_ok(frames);
+}
+
+fn vani_drain(d): i64 { drains = drains + 1; return vani_ok(d); }
+
+# Sample i of a whistle.
+fn _whistled(i): i64 {
+    var s: f64 = f64_sin(6.283185307179586 * 1200.0 * f64_from(i) / 48000.0);
+    return f64_to(f64_floor(s * 3000.0)) & 0xFFFF;
+}
+
+# An empty room of hiss at -60 dB, with the microphone pulled out after `seconds`.
+fn room_new(seconds): i64 {
+    now = 0;
+    taken = 0;
+    stopped = 0;
+    starts = 0;
+    lost = 0;
+    deaf = 0;
+    fail_again = 0;
+    began = 0;
+    hum = 0;
+    played = 0;
+    drains = 0;
+    ends = seconds * 48000;
+    var i = 0;
+    while (i < ROOM_LEN) {
+        var x: f64 = rng_normal();
+        store16(air + i * 2, f64_to(f64_floor(x * 32.767)) & 0xFFFF);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# A whistle of half a second at `second`.
+fn whistle(second: f64): i64 {
+    var from = f64_to(second * 48000.0);
+    var i = 0;
+    while (i < 24000) {
+        store16(air + (from + i) * 2, _whistled(i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Listen in the room with the ear `e` until the microphone is pulled out. Returns what the conversation did.
+fn converse(e: *VanshEar, tape: *VanshTape): i64 {
+    var why = 0;
+    var s: *VanshSource = vansh_source_mic(MIC, &why);
+    if (s == 0) { return 0 - 2; }
+    assert_eq(s.channel, 0, "the channel with the microphone on it is listened to");
+    return _vansh_converse(e, s, tape, SPEAKER);
+}
+
+fn main(): i64 {
+    alloc_init();
+    rng_seed(8);
+    air = alloc(ROOM_LEN * 2);
+    format = vani_format_new(48000, 2, 16, SND_PCM_FORMAT_S16_LE);
+    # An ear that takes every sound for a hum, its own voice too.
+    var e: *VanshEar = vansh_ear_default();
+    store64(e.params + (e.b3 + VANSH_SOUND_HUM) * 8, 100000.0);
+    var tape: *VanshTape = vansh_tape_new();
+
+    test_group("answering in a room");
+    room_new(30);
+    whistle(2.0);
+    whistle(12.0);
+    whistle(22.0);
+    assert_eq(converse(e, tape), 0 - 1, "it goes on until the microphone is gone");
+    assert_eq(starts, 3, "three whistles are answered, and its own voice is not");
+    assert_eq(tape.frames, 0, "nothing of it is kept");
+    assert(lost > 0, "what was recorded while it spoke is thrown away");
+    assert_eq(memory[2], memory[1], "and it needs no more memory the longer it goes on");
+    var speech = _vansh_spoken[VANSH_SOUND_HUM];
+    assert(speech != 0, "the reply was spoken");
+    assert_eq(played, 3 * (VANSH_LEAD + vec_len(speech) + VANSH_PAUSE), "it plays its reply each time, and no more");
+    assert_eq(drains, 3, "and waits until it is over");
+
+    room_new(24);
+    hum = 1;
+    whistle(1.0);
+    whistle(12.0);
+    assert_eq(converse(e, tape), 0 - 1, "a microphone that starts with a noise of its own");
+    assert_eq(starts, 2, "is not answered for that");
+
+    room_new(10);
+    whistle(1.0);
+    assert_eq(converse(e, tape), 0 - 1, "a whistle a moment after it began to listen");
+    assert_eq(starts, 1, "is answered: it knows the room by then");
+
+    test_group("things that go wrong");
+    room_new(30);
+    whistle(2.0);
+    whistle(2.9);
+    assert_eq(converse(e, tape), 0 - 1, "a whistle while it answers another");
+    assert_eq(starts, 1, "is not heard");
+    room_new(20);
+    assert_eq(converse(e, tape), 0 - 1, "a quiet room");
+    assert_eq(starts, 0, "is not answered");
+    room_new(30);
+    deaf = 1;
+    whistle(2.0);
+    whistle(12.0);
+    fail_again = 1;
+    assert_eq(converse(e, tape), 0 - 1, "a microphone that cannot be started again");
+    assert_eq(starts, 1, "ends the conversation after the answer");
+    room_new(0);
+    assert_eq(converse(e, tape), 0 - 2, "one that is gone at once is not listened to");
+    return assert_summary();
+}
+
+fn _entry(): i64 {
+    var failed = main();
+    if (failed > 0) { failed = 1; }
+    sys_exit_group(failed);
+    return 0;
+}
+_entry();

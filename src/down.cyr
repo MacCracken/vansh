@@ -1,0 +1,104 @@
+# down.cyr — a recording at 48 kHz brought down to the 8 kHz the ear listens at, a piece at a time.
+#
+# Every sixth sample is kept. What is above 4 kHz would fold back into the range the ear hears, so a windowed-sinc
+# low-pass takes it out first; and two high-pass filters at 100 Hz take out the slow wander of an input's electronics,
+# which can be louder than a quiet room.
+
+enum VanshDownSize {
+    VANSH_DOWN_TAPS = 192;      # the low-pass filter's length: 4 ms
+    VANSH_DOWN_ROOM = 4992;     # samples held: the filter's length and one piece
+    VANSH_DOWN_MOST = 4800;     # the most samples in a piece
+}
+
+struct VanshDown {
+    held: i64;                  # f64[VANSH_DOWN_ROOM]: samples not yet passed by the filter
+    count: i64;                 # how many
+    high: i64;                  # f64[4]: the high-pass filters' last inputs and outputs
+}
+
+var _vansh_down_taps = 0;       # f64[VANSH_DOWN_TAPS], summing to 1
+
+fn _vansh_down_alloc(): *VanshDown { return alloc(sizeof(VanshDown)); }
+
+# One step of a high-pass filter at 100 Hz whose last input and output are at `last`. High pitches pass unchanged.
+fn _vansh_high_pass(last, x: f64): f64 {
+    var x1: f64 = load64(last);
+    var y1: f64 = load64(last + 8);
+    var keep: f64 = 0.98699524;                      # e^(-2 pi 100 / 48000)
+    var y: f64 = keep * y1 + (1.0 + keep) / 2.0 * (x - x1);
+    store64(last, x);
+    store64(last + 8, y);
+    return y;
+}
+
+# The low-pass filter: a sinc at 3600 Hz under a Blackman window.
+fn _vansh_down_init(): i64 {
+    if (_vansh_down_taps != 0) { return 0; }
+    var taps = t_alloc(VANSH_DOWN_TAPS);
+    var sum: f64 = 0.0;
+    var i = 0;
+    while (i < VANSH_DOWN_TAPS) {
+        var middle: f64 = f64_from(VANSH_DOWN_TAPS - 1) / 2.0;
+        var a: f64 = 6.283185307179586 * 3600.0 / 48000.0 * (f64_from(i) - middle);     # never 0: the length is even
+        var turn: f64 = 6.283185307179586 * (f64_from(i) + 0.5) / f64_from(VANSH_DOWN_TAPS);
+        var once: f64 = f64_cos(turn);
+        var twice: f64 = f64_cos(turn * 2.0);
+        var tap: f64 = f64_sin(a) / a * (0.42 - 0.5 * once + 0.08 * twice);
+        store64(taps + i * 8, tap);
+        sum = sum + tap;
+        i = i + 1;
+    }
+    t_scale(taps, VANSH_DOWN_TAPS, f64_div(1.0, sum));
+    _vansh_down_taps = taps;
+    return 0;
+}
+
+# Forget the sound so far.
+fn vansh_down_reset(d: *VanshDown): i64 {
+    d.count = 0;
+    memset(d.high, 0, 32);
+    return 0;
+}
+
+# A new converter, or 0 without memory.
+fn vansh_down_new(): *VanshDown {
+    _vansh_down_init();
+    var d: *VanshDown = _vansh_down_alloc();
+    if (d == 0) { return 0; }
+    d.held = t_alloc(VANSH_DOWN_ROOM);
+    d.high = t_alloc(4);
+    vansh_down_reset(d);
+    return d;
+}
+
+# Take n samples (at most VANSH_DOWN_MOST) of f64 sound at 48 kHz, and put what can be made of them at 8 kHz in `out`.
+# Returns how many samples that is: a sixth of n, except that the first of a recording go into filling the filter.
+fn vansh_down_take(d: *VanshDown, from, n, out): i64 {
+    var i = 0;
+    while (i < n) {
+        var x: f64 = _vansh_sample(load64(from + i * 8));
+        x = _vansh_high_pass(d.high, x);
+        x = _vansh_high_pass(d.high + 16, x);
+        store64(d.held + d.count * 8, x);
+        d.count = d.count + 1;
+        i = i + 1;
+    }
+    var made = 0;
+    var at = 0;
+    while (at + VANSH_DOWN_TAPS <= d.count) {
+        var sum: f64 = 0.0;
+        var k = 0;
+        while (k < VANSH_DOWN_TAPS) {
+            var s: f64 = load64(d.held + (at + k) * 8);
+            var tap: f64 = load64(_vansh_down_taps + k * 8);
+            sum = sum + s * tap;
+            k = k + 1;
+        }
+        store64(out + made * 8, sum);
+        made = made + 1;
+        at = at + VANSH_RESAMPLE;
+    }
+    d.count = d.count - at;
+    memmove(d.held, d.held + at * 8, d.count * 8);
+    return made;
+}

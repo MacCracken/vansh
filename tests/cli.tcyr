@@ -1,0 +1,231 @@
+# cli.tcyr — which options go together, and which microphone is chosen: src/cli.cyr with pretend sound cards. The
+# vani_* functions defined below replace the library's, which is why the build warns of duplicates. tests/cli.sh runs
+# the whole program, but not with an option that could reach a real microphone.
+
+include "lib/assert.cyr"
+include "lib/tyche.cyr"
+include "lib/rosnet.cyr"
+include "lib/hisab.cyr"
+include "lib/goonj.cyr"
+include "lib/naad.cyr"
+include "lib/svara.cyr"
+include "lib/varna.cyr"
+include "lib/shabdakosh.cyr"
+include "lib/shabda.cyr"
+include "lib/cmdit.cyr"
+include "src/sound.cyr"
+include "src/features.cyr"
+include "src/reply.cyr"
+include "src/tape.cyr"
+include "src/voice.cyr"
+include "src/down.cyr"
+include "src/practice.cyr"
+include "src/conv.cyr"
+include "src/ear.cyr"
+include "src/outputs.cyr"
+include "src/speaker.cyr"
+include "src/inputs.cyr"
+include "src/gate.cyr"
+include "src/recording.cyr"
+include "src/listen.cyr"
+include "src/turn.cyr"
+include "src/cli.cyr"
+
+# --- the pretend cards: card n gives noise of height[n], whose switch is off[n], unless busy[n] ---
+
+var height: i64[8];             # in steps of 16 bits
+var off: i64[8];
+var busy: i64[8];
+var stuck = 0;                  # 1: no switch can be turned
+var format = 0;
+var opened = 0 - 1;             # the card and device opened last
+var opened_device = 0 - 1;
+var held = 0;                   # devices open now
+var gone = 0;                   # 1: whatever is opened stops at once
+
+fn vani_open_capture(card, device): i64 {
+    if (busy[card] == 1) { return vani_err_result(VANI_ERR_DEVICE_BUSY); }
+    opened = card;
+    opened_device = device;
+    held = held + 1;
+    return vani_ok(100 + card);
+}
+fn vani_configure_buffered(d, fmt, period, frames): i64 {
+    if (vani_format_alsa(fmt) != SND_PCM_FORMAT_S16_LE) { return vani_err_result(VANI_ERR_FORMAT_UNSUPPORTED); }
+    format = fmt;
+    return vani_ok(d);
+}
+fn vani_configure(d, fmt): i64 { return vani_err_result(VANI_ERR_FORMAT_UNSUPPORTED); }
+fn vani_format_get(d): i64 { return format; }
+fn vani_prepare(d): i64 { return vani_ok(d); }
+fn vani_close(d): i64 { held = held - 1; return 0; }
+fn vani_record(d, buf, frames): i64 {
+    if (gone == 1) { return vani_err_result(VANI_ERR_DISCONNECTED); }
+    var i = 0;
+    while (i < frames * 2) {
+        var x: f64 = rng_normal();
+        x = x * f64_from(height[d - 100]);
+        store16(buf + i * 2, f64_to(f64_floor(x)) & 65535);
+        i = i + 1;
+    }
+    return vani_ok(frames);
+}
+fn vani_mixer_open(card): i64 { return vani_ok(card); }
+fn vani_mixer_close(m): i64 { return 0; }
+fn vani_mixer_get_mute(m, name): i64 { return vani_ok(off[m]); }
+fn vani_mixer_set_mute(m, name, muted): i64 {
+    if (stuck == 0) { off[m] = muted; }
+    return vani_ok(0);
+}
+fn vani_mixer_get_volume(m, name): i64 { return vani_ok(50); }
+fn vani_mixer_set_volume(m, name, percent): i64 { return vani_err_result(VANI_ERR_MIXER_ELEM); }
+
+# Three cards of that height each, all switched on and free. The third's microphone is its device 5.
+fn _cards(a, b, c): i64 {
+    height[0] = a;
+    height[1] = b;
+    height[2] = c;
+    var i = 0;
+    while (i < 3) { off[i] = 0; busy[i] = 0; i = i + 1; }
+    stuck = 0;
+    var inputs = vec_new();
+    vec_push(inputs, vansh_input_new(0, 0, "Card 0"));
+    vec_push(inputs, vansh_input_new(1, 0, "Card 1"));
+    vec_push(inputs, vansh_input_new(2, 5, "Card 2"));
+    return inputs;
+}
+
+# The card chosen of `inputs`, or -1 for none.
+fn _chosen(inputs): i64 {
+    var best: *VanshInput = _vansh_loudest(inputs);
+    assert_eq(held, 0, "all are closed again");
+    if (best == 0) { return 0 - 1; }
+    return best.card;
+}
+
+fn test_choice(): i64 {
+    test_group("the microphone to listen to");
+    assert_eq(_chosen(_cards(10, 300, 40)), 1, "is the loudest");
+    var inputs = _cards(10, 300, 40);
+    busy[1] = 1;
+    assert_eq(_chosen(inputs), 2, "of those no other program has");
+    busy[0] = 1;
+    busy[2] = 1;
+    assert_eq(_chosen(inputs), 0 - 1, "and none when there is none");
+    # Only device 0 has a switch that is looked at.
+    inputs = _cards(300, 10, 0);
+    off[0] = 1;
+    assert_eq(_chosen(inputs), 1, "one that is switched off is left, however it hisses");
+    inputs = _cards(10, 300, 0);
+    off[0] = 1;
+    busy[1] = 1;
+    busy[2] = 1;
+    assert_eq(_chosen(inputs), 0, "unless there is no other");
+    assert(_vansh_live_input(inputs) == 0, "and then it is not listened to");
+    inputs = _cards(0, 0, 0);
+    assert(_vansh_live_input(inputs) == 0, "nor is one that gives nothing at all");
+
+    inputs = _cards(10, 40, 300);
+    var best: *VanshInput = _vansh_live_input(inputs);
+    assert(best != 0, "a microphone that works is");
+    var mic = 0;
+    opened = 0 - 1;
+    var s: *VanshSource = _vansh_source_live(best, &mic);
+    assert(s != 0, "and opened");
+    assert_eq(opened, 2, "on its own card");
+    assert_eq(opened_device, 5, "and device");
+    assert_eq(mic, 102, "with its handle kept, to close it");
+    assert_eq(s.mic, 102, "and to listen to");
+    vani_close(mic);
+    gone = 1;
+    mic = 0;
+    assert(_vansh_source_live(best, &mic) == 0, "one that stops at once is not listened to");
+    assert_eq(mic, 102, "and can be closed");
+    vani_close(mic);
+    gone = 0;
+    return 0;
+}
+
+fn test_unmute(): i64 {
+    test_group("--inputs --unmute");
+    var inputs = _cards(10, 10, 10);
+    off[1] = 1;
+    assert_eq(_vansh_list_inputs(inputs, 0), CMDIT_EXIT_OK, "an input that is off is listed");
+    assert_eq(off[1], 1, "and left off");
+    assert_eq(_vansh_list_inputs(inputs, 1), CMDIT_EXIT_OK, "or turned on when asked");
+    assert_eq(off[1], 0, "and is on");
+    off[1] = 1;
+    stuck = 1;
+    assert_eq(_vansh_list_inputs(inputs, 1), CMDIT_EXIT_RUN, "a switch that will not turn is a failure");
+    return 0;
+}
+
+# What _vansh_clash says to a command line of up to four words, 0 for "nothing".
+fn _clash(a, b, c, d): i64 {
+    var words: i64[5];
+    words[0] = "vansh";
+    words[1] = a;
+    words[2] = b;
+    words[3] = c;
+    words[4] = d;
+    var n = 5;
+    while (words[n - 1] == 0) { n = n - 1; }
+    var h = cmdit_new("vansh");
+    var o = VanshOptions { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    _vansh_flags(h, &o);
+    assert_eq(cmdit_parse_argv(h, n, &words), CMDIT_OK, "the words are options");
+    return _vansh_clash(h, &o);
+}
+
+fn _refused(a, b, c, d): i64 {
+    if (_clash(a, b, c, d) != 0) { return assert(1, a); }
+    print("  accepted: ", 12);
+    print(a, strlen(a));
+    print(" ", 1);
+    print(b, strlen(b));
+    print("\n", 1);
+    return assert_eq(0, 1, "two options that do not go together are refused");
+}
+
+fn test_clash(): i64 {
+    test_group("options that do not go together");
+    _refused("--listen", "--hear", "x.wav", 0);
+    _refused("--listen", "--wav", "x.wav", 0);
+    _refused("--listen", "--sound", "hum", 0);
+    _refused("--hear", "x.wav", "--sound", "hum");
+    _refused("--hear", "x.wav", "--wav", "x.wav");
+    _refused("--unmute", "--mute", 0, 0);
+    _refused("--unmute", "--meter", 0, 0);
+    _refused("--boost", "--mute", 0, 0);
+    _refused("--boost", "--inputs", 0, 0);
+    _refused("--inputs", "--meter", 0, 0);
+    _refused("--inputs", "--listen", 0, 0);
+    _refused("--outputs", "--listen", 0, 0);
+    _refused("--outputs", "--inputs", 0, 0);
+    _refused("--inputs", "--card", "1", 0);
+    _refused("--meter", "--device", "1", 0);
+    _refused("--outputs", "--wav", "x.wav", 0);
+    _refused("--meter", "--sound", "hum", 0);
+
+    test_group("options that do");
+    assert_eq(_clash("--mute", 0, 0, 0), 0, "--mute alone");
+    assert_eq(_clash("--listen", "--card", "1", "--mute"), 0, "--listen with a card to answer on");
+    assert_eq(_clash("--hear", "x.wav", "--wav", "y.wav"), 0, "--hear with another file to write");
+    assert_eq(_clash("--inputs", "--unmute", 0, 0), 0, "--inputs with --unmute");
+    assert_eq(_clash("--meter", "--boost", 0, 0), 0, "--meter with --boost");
+    assert_eq(_clash("--sound", "hum", "--wav", "x.wav"), 0, "--sound with --wav");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    rng_seed(3);
+    test_choice();
+    test_unmute();
+    test_clash();
+    var failures = assert_summary();
+    if (failures > 100) { failures = 100; }
+    return failures;
+}
+fn _entry(): i64 { var r = main(); sys_exit_group(r); return 0; }
+_entry();

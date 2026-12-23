@@ -15,12 +15,19 @@ include "lib/shabda.cyr"
 include "lib/cmdit.cyr"
 include "src/sound.cyr"
 include "src/features.cyr"
-include "src/ear.cyr"
 include "src/reply.cyr"
 include "src/tape.cyr"
 include "src/voice.cyr"
+include "src/down.cyr"
+include "src/practice.cyr"
+include "src/conv.cyr"
+include "src/ear.cyr"
 include "src/outputs.cyr"
 include "src/speaker.cyr"
+include "src/inputs.cyr"
+include "src/gate.cyr"
+include "src/recording.cyr"
+include "src/listen.cyr"
 include "src/turn.cyr"
 include "src/cli.cyr"
 
@@ -349,10 +356,14 @@ fn test_playing(): i64 {
     return 0;
 }
 
-# The conversation as _vansh_talk plays it. The ear is untrained, so what it hears here is chance.
+# The conversation as _vansh_talk plays it. The ear is untrained, so it is made sure that every sound is a hum.
 fn test_talking(): i64 {
     test_group("talking");
+    assert_eq(vansh_sound_init(), 0, "there are sounds to make");
     var e: *VanshEar = vansh_ear_default();
+    var bias = e.params + (e.b3 + VANSH_SOUND_HUM) * 8;
+    var unsure = load64(bias);
+    store64(bias, 100000.0);
     var tape: *VanshTape = vansh_tape_new();
     reset();
     assert(_vansh_talk(e, 0, VANSH_SOUND_COUNT - 1, tape, HANDLE) >= 0, "a conversation is played");

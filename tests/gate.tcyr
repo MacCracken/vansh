@@ -1,0 +1,522 @@
+# gate.tcyr — from a recording to the clip the ear gets: src/down.cyr, src/gate.cyr and src/recording.cyr.
+
+include "lib/assert.cyr"
+include "lib/tyche.cyr"
+include "lib/rosnet.cyr"
+include "lib/hisab.cyr"
+include "src/sound.cyr"
+include "src/features.cyr"
+include "src/tape.cyr"
+include "src/outputs.cyr"
+include "src/inputs.cyr"
+include "src/down.cyr"
+include "src/gate.cyr"
+include "src/recording.cyr"
+include "src/listen.cyr"
+
+var file = "build/gate-test.wav";
+
+# --- src/down.cyr ---
+
+# n samples of a sine at 48 kHz, on top of a constant.
+fn _sine(n, freq: f64, height: f64, constant: f64): i64 {
+    var wave = t_alloc(n);
+    var i = 0;
+    while (i < n) {
+        var s: f64 = f64_sin(6.283185307179586 * freq * f64_from(i) / 48000.0);
+        store64(wave + i * 8, constant + height * s);
+        i = i + 1;
+    }
+    return wave;
+}
+
+# Bring n samples down in pieces of `piece`. Returns how many came out, at `out`.
+fn _down(wave, n, piece, out): i64 {
+    var d: *VanshDown = vansh_down_new();
+    var made = 0;
+    var at = 0;
+    while (at < n) {
+        var take = if (n - at < piece) { n - at } else { piece };
+        made = made + vansh_down_take(d, wave + at * 8, take, out + made * 8);
+        at = at + take;
+    }
+    return made;
+}
+
+# The largest magnitude in x[from..to).
+fn _height(x, from, to): f64 {
+    var top: f64 = 0.0;
+    while (from < to) {
+        var v: f64 = load64(x + from * 8);
+        if (v < 0.0) { v = 0.0 - v; }
+        if (v > top) { top = v; }
+        from = from + 1;
+    }
+    return top;
+}
+
+fn _between(x: f64, low: f64, high: f64, what): i64 {
+    if (x < low || x > high) { print("  got ", 6); fmt_float(x, 5); print("\n", 1); }
+    return assert_eq(x >= low && x <= high, 1, what);
+}
+
+# How high a tone of height 1 still is at 8 kHz, once the filters have settled.
+fn _passes(freq: f64): f64 {
+    var out = t_alloc(8000);
+    var made = _down(_sine(48000, freq, 1.0, 0.0), 48000, 4800, out);
+    return _height(out, 2000, made);
+}
+
+fn test_down(): i64 {
+    test_group("48 kHz to 8 kHz");
+    _between(_passes(400.0), 0.92, 1.01, "a hum passes");
+    _between(_passes(1000.0), 0.97, 1.01, "a whistle passes");
+    _between(_passes(2900.0), 0.93, 1.01, "and a high one");
+    _between(_passes(4600.0), 0.0, 0.002, "what is too high for the ear is gone");
+    _between(_passes(7000.0), 0.0, 0.002, "and does not come back as a lower pitch");
+    _between(_passes(10.0), 0.0, 0.02, "nor is there any wander");
+    var out = t_alloc(8000);
+    var made = _down(_sine(48000, 1000.0, 0.0, 0.3), 48000, 4800, out);
+    _between(_height(out, 2000, made), 0.0, 0.0001, "or a constant");
+    assert_eq(made, (48000 - VANSH_DOWN_TAPS) / 6 + 1, "one sample is kept of six");
+
+    var wave = _sine(20000, 900.0, 0.5, 0.0);
+    var whole = t_alloc(4000);
+    var parts = t_alloc(4000);
+    made = _down(wave, 20000, 4800, whole);
+    assert_eq(_down(wave, 20000, 480, parts), made, "small pieces make as much sound");
+    assert_eq(memeq(whole, parts, made * 8), 1, "and the same");
+    assert_eq(_down(wave, 20000, 7, parts), made, "so do odd ones");
+    assert_eq(memeq(whole, parts, made * 8), 1, "and the same again");
+    store64(wave + 9000 * 8, 0x7FF8000000000000);
+    made = _down(wave, 20000, 480, parts);
+    var end: f64 = load64(parts + (made - 1) * 8);
+    assert_eq(f64_is_finite(end), 1, "a sample that is no number does not stay in the filters");
+    return 0;
+}
+
+# --- src/gate.cyr ---
+
+var room = 0;                   # the 8 kHz recording under test
+var room_len = 0;
+
+# `seconds` of a quiet room: noise at -60 dB.
+fn _quiet(seconds: f64): i64 {
+    room_len = f64_to(seconds * 8000.0);
+    room = t_alloc(room_len);
+    var i = 0;
+    while (i < room_len) {
+        var n: f64 = rng_normal();
+        store64(room + i * 8, 0.001 * n);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Add a tone of `freq` Hz from `from` to `to` seconds.
+fn _tone(from: f64, to: f64, freq: f64, height: f64): i64 {
+    var i = f64_to(from * 8000.0);
+    var end = f64_to(to * 8000.0);
+    while (i < end) {
+        var s: f64 = f64_sin(6.283185307179586 * freq * f64_from(i) / 8000.0);
+        var x: f64 = load64(room + i * 8);
+        store64(room + i * 8, x + height * s);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Add a hum that swells from the hiss to `height`, evenly in dB, over `rise` seconds, and stays there until `to`.
+fn _swell(from: f64, rise: f64, to: f64, freq: f64, height: f64): i64 {
+    var i = f64_to(from * 8000.0);
+    var top = f64_to((from + rise) * 8000.0);
+    var end = f64_to(to * 8000.0);
+    while (i < end) {
+        var h: f64 = height;
+        if (i < top) {
+            var down: f64 = f64_from(top - i) / (rise * 8000.0);
+            var part: f64 = f64_exp((0.0 - 6.9) * down);         # 60 dB
+            h = height * part;
+        }
+        var s: f64 = f64_sin(6.283185307179586 * freq * f64_from(i) / 8000.0);
+        var x: f64 = load64(room + i * 8);
+        store64(room + i * 8, x + h * s);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Add a knock at `at` seconds: noise that dies away by 60 dB in 0.15 s.
+fn _knock(at: f64, height: f64): i64 {
+    var i = 0;
+    while (i < 1600) {
+        var left: f64 = f64_exp((0.0 - 6.9) * f64_from(i) / 1200.0);
+        var n: f64 = rng_normal();
+        var x: f64 = load64(room + (f64_to(at * 8000.0) + i) * 8);
+        store64(room + (f64_to(at * 8000.0) + i) * 8, x + height * left * n);
+        i = i + 1;
+    }
+    return 0;
+}
+
+var clips = 0;                  # sounds the gate found
+var clip_at: i64[16];           # the step each ended at
+var clip_len: i64[16];          # its samples
+var clip_from: i64[16];         # where in the recording it is, or -1 when it is nowhere in it
+
+# Run the recording through `g`.
+fn _listen(g: *VanshGate): i64 {
+    clips = 0;
+    var step = 0;
+    while ((step + 1) * VANSH_STEP <= room_len) {
+        if (vansh_gate_hear(g, room + step * VANSH_STEP * 8) == 1 && clips < 16) {
+            clip_at[clips] = step;
+            clip_len[clips] = g.len;
+            clip_from[clips] = 0 - 1;
+            var from = 0;
+            while (from + g.len <= room_len) {
+                if (memeq(room + from * 8, vansh_gate_clip(g), g.len * 8) == 1) { clip_from[clips] = from; }
+                from = from + VANSH_STEP;
+            }
+            clips = clips + 1;
+        }
+        step = step + 1;
+    }
+    return clips;
+}
+
+# Check that clip i holds the recording from sample `from` to `to`, and at most 40 ms more at either end.
+fn _span(i, from, to, what): i64 {
+    var start = clip_from[i];
+    var end = start + clip_len[i];
+    var right = start >= from - 320 && start <= from && end >= to && end <= to + 320;
+    if (right == 0) { print("  got ", 6); fmt_int(start - from); print(" and ", 5); fmt_int(end - to); print("\n", 1); }
+    return assert_eq(right, 1, what);
+}
+
+fn test_gate(): i64 {
+    test_group("noticing a sound");
+    _quiet(5.0);
+    assert_eq(_listen(vansh_gate_new()), 0, "a quiet room is no sound");
+    _tone(1.0, 1.5, 900.0, 0.1);
+    assert_eq(_listen(vansh_gate_new()), 1, "a whistle is one");
+    _span(0, 8000, 12000, "it is cut out with the whistle in it and at most 40 ms around it");
+    _between(f64_from(clip_at[0]), 174.0, 179.0, "a quarter of a second later it is known to be over");
+
+    _quiet(5.0);
+    _tone(1.0, 1.3, 800.0, 0.1);
+    _tone(1.5, 1.8, 1200.0, 0.1);
+    assert_eq(_listen(vansh_gate_new()), 1, "two notes with a short pause are one sound");
+    _span(0, 8000, 14400, "with both notes in it");
+    _quiet(5.0);
+    _tone(1.0, 1.3, 800.0, 0.1);
+    _tone(1.7, 2.0, 1200.0, 0.1);
+    assert_eq(_listen(vansh_gate_new()), 2, "with a long pause they are two");
+    _span(1, 13600, 16000, "and the second is cut out like the first");
+
+    _quiet(5.0);
+    _tone(1.0, 1.05, 900.0, 0.5);
+    assert_eq(_listen(vansh_gate_new()), 0, "a click is not a sound to answer");
+    _quiet(5.0);
+    _tone(1.0, 2.0, 900.0, 0.0002);
+    assert_eq(_listen(vansh_gate_new()), 0, "nor is one that is lost in the hiss");
+    _quiet(5.0);
+    _tone(1.0, 2.0, 900.0, 0.002);
+    assert_eq(_listen(vansh_gate_new()), 1, "but one that adds only 5 dB to the room is found by its pitch");
+    _span(0, 8000, 16000, "and cut out whole");
+    _quiet(60.0);
+    assert_eq(_listen(vansh_gate_new()), 0, "a minute of hiss is no sound");
+    _quiet(5.0);
+    _tone(1.0, 1.5, 900.0, 0.1);
+    _tone(1.5, 1.7, 900.0, 0.005);
+    _listen(vansh_gate_new());
+    _span(0, 8000, 12000, "the echo that a sound dies away in is cut off");
+    return 0;
+}
+
+fn test_gate_kinds(): i64 {
+    test_group("sounds of every kind");
+    _quiet(5.0);
+    _tone(1.0, 1.5, 130.0, 0.01);
+    assert_eq(_listen(vansh_gate_new()), 1, "a low hum is a sound");
+    _quiet(5.0);
+    _tone(1.0, 1.5, 3000.0, 0.01);
+    assert_eq(_listen(vansh_gate_new()), 1, "so is a high whistle");
+    _quiet(5.0);
+    _swell(1.0, 1.0, 3.0, 250.0, 0.03);
+    assert_eq(_listen(vansh_gate_new()), 1, "and a hum that takes a second to swell");
+    _quiet(5.0);
+    _knock(1.0, 0.3);
+    assert_eq(_listen(vansh_gate_new()), 0, "a knock with its echo is none");
+    _quiet(5.0);
+    _tone(1.0, 2.0, 250.0, 0.01);
+    _knock(0.85, 0.9);
+    assert_eq(_listen(vansh_gate_new()), 1, "a hum just after a knock is");
+    _between(f64_from(clip_from[0]), 7000.0, 8000.0, "and is cut out with no more than the end of its echo");
+    _quiet(5.0);
+    _tone(1.0, 2.0, 250.0, 0.01);
+    _knock(1.5, 0.9);
+    assert_eq(_listen(vansh_gate_new()), 1, "and so is one with a knock in it");
+    _span(0, 8000, 16000, "whole");
+    return 0;
+}
+
+fn test_gate_long(): i64 {
+    test_group("sounds that go on");
+    _quiet(7.0);
+    _tone(1.0, 4.5, 900.0, 0.1);
+    assert_eq(_listen(vansh_gate_new()), 1, "a sound of 3.5 s is a sound");
+    assert_eq(clip_len[0], 24000, "of which the ear gets 3 s");
+    _quiet(10.0);
+    _tone(1.0, 5.2, 300.0, 0.01);
+    _tone(6.2, 8.2, 300.0, 0.01);
+    assert_eq(_listen(vansh_gate_new()), 2, "one of 4 s is too, and so is the next at that pitch");
+    _quiet(18.0);
+    _tone(1.0, 18.0, 300.0, 0.01);
+    _tone(15.0, 15.5, 1000.0, 0.2);
+    assert_eq(_listen(vansh_gate_new()), 1, "a machine that starts and stays on is not, but a whistle over it is");
+    _span(0, 120000, 124000, "and it is the whistle that is found");
+    _quiet(20.0);
+    _tone(1.0, 15.0, 300.0, 0.03);
+    _tone(16.0, 17.0, 300.0, 0.003);
+    assert_eq(_listen(vansh_gate_new()), 1, "a second after it stops, a hum 20 dB softer than it is heard");
+    _span(0, 128000, 136000, "whole");
+    _quiet(16.0);
+    _tone(1.0, 10.93, 300.0, 0.03);
+    assert_eq(_listen(vansh_gate_new()), 1, "a sound that ends just before it would be a machine is a sound");
+    _quiet(5.0);
+    memset(room, 0, room_len * 8);
+    _tone(1.0, 1.5, 900.0, 0.1);
+    assert_eq(_listen(vansh_gate_new()), 1, "digital silence is a very quiet room");
+    _span(0, 8000, 12000, "in which a sound is cut out as in any other");
+    _quiet(3.0);
+    _tone(0.1, 0.4, 900.0, 0.1);
+    assert_eq(_listen(vansh_gate_new()), 0, "a sound while the gate gets to know the room is not heard");
+
+    # A second recording through the same gate: the room is known already.
+    var g: *VanshGate = vansh_gate_new();
+    _quiet(2.0);
+    _listen(g);
+    vansh_gate_reset(g);
+    _quiet(2.0);
+    _tone(0.1, 0.6, 900.0, 0.1);
+    assert_eq(_listen(g), 1, "a gate that starts over still knows the room");
+    return 0;
+}
+
+# --- src/recording.cyr ---
+
+var bytes = 0;                  # a WAV file being put together
+var size = 0;
+
+fn _put(value, width): i64 {
+    var i = 0;
+    while (i < width) { store8(bytes + size, (value >> (i * 8)) & 255); size = size + 1; i = i + 1; }
+    return 0;
+}
+
+fn _name(s): i64 { memcpy(bytes + size, s, 4); size = size + 4; return 0; }
+
+# Write a WAV file of 6 samples (0, 1, 2 ...) and read it back. `claim` is the length its data chunk gives itself.
+fn _wav(code, channels, rate, bits, claim, r: *VanshRecording): i64 {
+    size = 0;
+    _name("RIFF"); _put(0, 4); _name("WAVE");
+    _name("LIST"); _put(3, 4); _put(0, 4);           # an odd chunk is followed by a byte that is not counted
+    var more = if (code == 65534) { 24 } else { 0 };
+    _name("fmt "); _put(16 + more, 4);
+    _put(code, 2); _put(channels, 2); _put(rate, 4); _put(rate * channels * bits / 8, 4);
+    _put(channels * bits / 8, 2); _put(bits, 2);
+    if (more > 0) { _put(0, 8); _put(1, 4); _put(0, 4); _put(0, 8); }    # the code is 1, 24 bytes in
+    _name("data"); _put(claim, 4);
+    var i = 0;
+    while (i < 6) { _put(i, bits / 8); i = i + 1; }
+    file_write_all(file, bytes, size);
+    return vansh_recording_read(file, r);
+}
+
+fn test_recording(): i64 {
+    test_group("a WAV file in place of a microphone");
+    bytes = alloc(4096);
+    var r = VanshRecording { 0, 0, 0, 0 };
+    assert_eq(_wav(1, 2, 48000, 16, 12, &r), 0, "a 16-bit stereo file is read");
+    assert_eq(r.frames, 3, "with its frames");
+    assert_eq(r.channels, 2, "its channels");
+    assert_eq(r.bits, 16, "its width");
+    assert_eq(load16(r.pcm + 10), 5, "and its sound");
+    assert_eq(_wav(1, 1, 48000, 32, 24, &r), 0, "so is a 32-bit one with one channel");
+    assert_eq(r.frames, 6, "with its frames");
+    assert_eq(load32(r.pcm + 20), 5, "and its sound");
+    assert_eq(_wav(1, 1, 48000, 16, 0, &r), 0, "one whose recorder never wrote its length");
+    assert_eq(r.frames, 6, "is read to its end");
+    assert_eq(_wav(1, 1, 48000, 16, 4000000000, &r), 0, "one that claims more than it has");
+    assert_eq(r.frames, 6, "too");
+    assert_eq(_wav(1, 1, 44100, 16, 12, &r), VANSH_RECORDING_FORMAT, "another rate is refused");
+    assert_eq(_wav(1, 1, 48000, 24, 18, &r), VANSH_RECORDING_FORMAT, "another width too");
+    assert_eq(_wav(3, 1, 48000, 32, 24, &r), VANSH_RECORDING_FORMAT, "and fractions");
+    assert_eq(_wav(1, 0, 48000, 16, 12, &r), VANSH_RECORDING_FORMAT, "and no channels");
+    r.channels = 0;
+    r.bits = 0;
+    assert_eq(_wav(65534, 1, 48000, 32, 24, &r), 0, "the newer way to write the same format is read");
+    assert_eq(r.frames, 6, "with its frames");
+    size = 0;
+    _name("RIFF"); _put(0, 4); _name("WAVE"); _name("data"); _put(12, 4); _put(0, 4); _put(0, 4); _put(0, 4);
+    file_write_all(file, bytes, size);
+    r.channels = 0;
+    r.bits = 0;
+    assert_eq(vansh_recording_read(file, &r), VANSH_RECORDING_KIND, "sound of no known format is refused");
+    file_write_all(file, bytes, 30);
+    assert_eq(vansh_recording_read(file, &r), VANSH_RECORDING_KIND, "a file cut short is not one");
+    file_write_all(file, "This is a letter, not a sound.", 30);
+    assert_eq(vansh_recording_read(file, &r), VANSH_RECORDING_KIND, "nor is a letter");
+    assert_eq(vansh_recording_read("build/no-such-file.wav", &r), VANSH_RECORDING_READ, "a file that is not there");
+    sys_unlink(file);
+    return 0;
+}
+
+# --- src/listen.cyr ---
+
+# A recording at 48 kHz, 32 bits and three channels: noise at -60 dB on all, and on the last a tone of `height` for
+# half a second from frame `first` on and another from 3.0 to 3.4 s.
+fn _tape(height: f64, first, r: *VanshRecording): i64 {
+    r.frames = 240000;
+    r.channels = 3;
+    r.bits = 32;
+    r.pcm = alloc(r.frames * 12);
+    var i = 0;
+    while (i < r.frames) {
+        var c = 0;
+        while (c < 3) {
+            var x: f64 = rng_normal();
+            x = 0.001 * x;
+            if (c == 2 && ((i >= first && i < first + 24000) || (i >= 144000 && i < 163200))) {
+                var s: f64 = f64_sin(6.283185307179586 * 900.0 * f64_from(i) / 48000.0);
+                x = x + height * s;
+            }
+            store32(r.pcm + (i * 3 + c) * 4, f64_to(f64_floor(x * 2147483647.0)) & 4294967295);
+            c = c + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# A recording with one channel at 48 kHz of a noise of `hiss` a sample, with a 900 Hz tone of `height` from `from` to
+# `to` seconds in every stretch of `every`.
+fn _tones(seconds: f64, hiss: f64, height: f64, from: f64, to: f64, every: f64, r: *VanshRecording): i64 {
+    r.frames = f64_to(seconds * 48000.0);
+    r.channels = 1;
+    r.bits = 32;
+    r.pcm = alloc(r.frames * 4);
+    var turn = f64_to(every * 48000.0);
+    var i = 0;
+    while (i < r.frames) {
+        var x: f64 = rng_normal();
+        x = x * hiss;
+        if (i % turn >= f64_to(from * 48000.0) && i % turn < f64_to(to * 48000.0)) {
+            var s: f64 = f64_sin(6.283185307179586 * 900.0 * f64_from(i) / 48000.0);
+            x = x + height * s;
+        }
+        store32(r.pcm + i * 4, f64_to(f64_floor(x * 2147483647.0)) & 4294967295);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# How many sounds a whole recording has.
+fn _sounds(r: *VanshRecording): i64 {
+    var s: *VanshSource = vansh_source_recording(r);
+    var n = 0;
+    while (vansh_listen(s) == VANSH_LISTEN_SOUND) { n = n + 1; }
+    return n;
+}
+
+fn test_listen_edges(): i64 {
+    test_group("recordings that start or stop with a sound");
+    var r = VanshRecording { 0, 0, 0, 0 };
+    _tones(2.0, 0.001, 0.02, 1.0, 1.9, 2.0, &r);
+    assert_eq(_sounds(&r), 1, "one that stops a tenth of a second after a sound has it");
+    _tones(2.0, 0.001, 0.02, 1.0, 2.0, 2.0, &r);
+    var s: *VanshSource = vansh_source_recording(&r);
+    assert_eq(vansh_listen(s), VANSH_LISTEN_SOUND, "and so does one that stops during it");
+    _between(vansh_listen_at(s), 0.95, 1.0, "which is known to start where it does");
+    assert_eq(vansh_listen(s), VANSH_LISTEN_END, "and is found once");
+    _tones(2.0, 0.001, 0.02, 1.95, 2.0, 2.0, &r);
+    assert_eq(_sounds(&r), 0, "a click at the end is still a click");
+    _tones(1.15, 0.001, 0.02, 0.05, 1.05, 2.0, &r);
+    assert_eq(_sounds(&r), 1, "a recording that is hardly longer than its sound has it");
+    _tones(8.0, 0.001, 0.002, 0.4, 1.6, 2.0, &r);
+    assert_eq(_sounds(&r), 4, "one with more sound than quiet still knows its room");
+    assert_eq(_vansh_step_level(t_alloc(VANSH_STEP)), 0, "digital silence is level 0");
+
+    # Two channels: a constant on the first, as an empty socket can have, and the microphone on the second.
+    var one = VanshRecording { 0, 0, 0, 0 };
+    _tones(3.0, 0.0001, 0.001, 1.0, 1.5, 3.0, &one);
+    r.frames = one.frames;
+    r.channels = 2;
+    r.bits = 32;
+    r.pcm = alloc(r.frames * 8);
+    var i = 0;
+    while (i < r.frames) {
+        store32(r.pcm + i * 8, 1073741824);
+        store32(r.pcm + i * 8 + 4, load32(one.pcm + i * 4));
+        i = i + 1;
+    }
+    s = vansh_source_recording(&r);
+    assert_eq(s.channel, 1, "a constant on another channel is not taken for the microphone");
+    return 0;
+}
+
+fn test_listen(): i64 {
+    test_group("listening to a recording");
+    rng_seed(5);                                     # the bounds below are for this room
+    var r = VanshRecording { 0, 0, 0, 0 };
+    _tape(0.1, 48000, &r);
+    var s: *VanshSource = vansh_source_recording(&r);
+    assert_eq(s.channel, 2, "the channel with the sound is the one listened to");
+    assert_eq(vansh_listen(s), VANSH_LISTEN_SOUND, "the first sound is found");
+    var g: *VanshGate = s.gate;
+    # The filter takes up to 5 ms longer than the sound at either end, which can reach into one more step.
+    _between(f64_from(g.len), 4000.0, 4640.0, "with its length");
+    _between(_height(vansh_gate_clip(g), 400, 3600), 0.95, 1.0, "scaled to its full height");
+    _between(f64_from(s.at), 84000.0, 86000.0, "a quarter of a second after it ends");
+    _between(vansh_listen_at(s), 0.95, 1.0, "and is known to start at 1 s");
+    assert_eq(vansh_listen(s), VANSH_LISTEN_SOUND, "and the second");
+    _between(f64_from(g.len), 3200.0, 3840.0, "with its length");
+    assert_eq(vansh_listen_again(s), 0, "a recording has nothing to throw away");
+    assert_eq(vansh_listen(s), VANSH_LISTEN_END, "and then it is over");
+    assert_eq(vansh_listen(s), VANSH_LISTEN_END, "and stays so");
+    # Noise of 0.001 a sample in 48000, whose window adds up to 95.6 of its power: 0.0000956 at every pitch.
+    var hiss: f64 = load64(g.room + 40 * 8);
+    _between(hiss * 1000000.0, 10.0, 20.0, "the room is as loud as its noise is at 8 kHz");
+    var part: f64 = load64(s.room + 40 * 8);
+    # The tone of 0.1 comes out of the filter at 0.09 to 0.11, where it starts, and is made 1: its power goes up by 83
+    # to 123.
+    _between(part / hiss, 80.0, 125.0, "and is made larger with the clip");
+    _tape(0.1, 0, &r);
+    s = vansh_source_recording(&r);
+    assert_eq(vansh_listen(s), VANSH_LISTEN_SOUND, "a recording that starts with a sound");
+    _between(f64_from(s.at), 34000.0, 38000.0, "has that one found");
+    assert_eq(vansh_listen(s), VANSH_LISTEN_SOUND, "and the next");
+    assert_eq(vansh_listen(s), VANSH_LISTEN_END, "and no more");
+    r.frames = 100;
+    s = vansh_source_recording(&r);
+    assert_eq(vansh_listen(s), VANSH_LISTEN_END, "one of a few samples is over at once");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    rng_seed(5);
+    test_down();
+    test_gate();
+    test_gate_kinds();
+    test_gate_long();
+    test_recording();
+    test_listen();
+    test_listen_edges();
+    var failures = assert_summary();
+    if (failures > 100) { failures = 100; }
+    return failures;
+}
+fn _entry(): i64 { var r = main(); sys_exit_group(r); return 0; }
+_entry();

@@ -1,0 +1,53 @@
+# recording.cyr — a WAV file to listen to in place of a microphone.
+
+enum VanshRecordingError {
+    VANSH_RECORDING_READ   = -1; # the file is not there, not readable, or over 256 MB
+    VANSH_RECORDING_KIND   = -2; # it is not a WAV file, or is cut short
+    VANSH_RECORDING_FORMAT = -3; # its sound is not 16- or 32-bit whole numbers at 48000 a second
+}
+
+struct VanshRecording {
+    pcm: i64;                   # the samples, channel by channel within each frame
+    frames: i64;
+    channels: i64;
+    bits: i64;                  # 16 or 32
+}
+
+fn _vansh_recording_new(): *VanshRecording { return alloc(sizeof(VanshRecording)); }
+
+# Read `path` into `r`. 0, or VANSH_RECORDING_*.
+fn vansh_recording_read(path, r: *VanshRecording): i64 {
+    var size = 0;
+    var data = file_read_whole_max(path, 268435456, &size);
+    if (data == 0) { return VANSH_RECORDING_READ; }
+    if (size < 12 || memeq(data, "RIFF", 4) == 0 || memeq(data + 8, "WAVE", 4) == 0) { return VANSH_RECORDING_KIND; }
+    r.channels = 0;
+    var known = 0;
+    var at = 12;
+    while (at + 8 <= size) {
+        var len = load32(data + at + 4);
+        var body = at + 8;
+        if (memeq(data + at, "fmt ", 4) == 1) {
+            if (len < 16 || body + len > size) { return VANSH_RECORDING_KIND; }
+            var code = load16(data + body);
+            # 0xFFFE keeps the real code in the first two bytes of a GUID, 24 bytes in.
+            if (code == 65534 && len >= 26) { code = load16(data + body + 24); }
+            r.channels = load16(data + body + 2);
+            r.bits = load16(data + body + 14);
+            if (code != 1 || load32(data + body + 4) != VANSH_VOICE_RATE) { return VANSH_RECORDING_FORMAT; }
+            if (r.bits != 16 && r.bits != 32) { return VANSH_RECORDING_FORMAT; }
+            if (r.channels < 1 || r.channels > VANSH_MIC_CHANNELS) { return VANSH_RECORDING_FORMAT; }
+            known = 1;
+        }
+        if (memeq(data + at, "data", 4) == 1) {
+            if (known == 0) { return VANSH_RECORDING_KIND; }
+            # A recorder that was cut off leaves a length that is too large, or 0.
+            if (len == 0 || body + len > size) { len = size - body; }
+            r.pcm = data + body;
+            r.frames = len / (r.channels * r.bits / 8);
+            return 0;
+        }
+        at = body + len + len % 2;
+    }
+    return VANSH_RECORDING_KIND;
+}

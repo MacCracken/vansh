@@ -10,30 +10,44 @@ struct VanshTurn {
     sure: f64;                  # and its probability
     reply: i64;                 # the sentence spoken
     from: i64;                  # where the turn is on the tape: its first frame
-    frames: i64;                # and how many it takes
+    frames: i64;                # and how many it takes, with the reply
+    said: i64;                  # the first frame of the reply
     why: i64;                   # shabda's error when vansh_turn returned VANSH_TURN_VOICE
 }
 
 enum VanshTurnResult {
+    VANSH_TURN_NOTHING = 1;     # none of the sounds vansh knows, or too unsure to say: there is no reply
     VANSH_TURN_OK     = 0;
     VANSH_TURN_VOICE  = -1;     # the reply could not be spoken
     VANSH_TURN_MEMORY = -2;     # the tape could not grow
 }
 
-# Listen to `wave` with the ear `e`, answer it, and put the sound and the answer on the tape. The reply follows from
-# what was heard and nothing else: this function is not told which sound was made.
-fn vansh_turn(e: *VanshEar, wave, tape: *VanshTape, out: *VanshTurn): i64 {
+var _vansh_spoken: i64[4];      # each reply's speech, once it has been spoken
+
+# The speech for `kind`'s reply, made the first time: a conversation can go on for hours, and memory is not given back.
+fn _vansh_speech(kind, why): i64 {
+    store64(why, 0);
+    if (_vansh_spoken[kind] == 0) { _vansh_spoken[kind] = vansh_say(vansh_reply(kind), why); }
+    return _vansh_spoken[kind];
+}
+
+# Listen to the `len` samples of `wave`, made in `room` (see vansh_features), with the ear `e`, answer them, and put the
+# sound and the answer on the tape. The reply follows from what was heard and nothing else: this function is not told
+# which sound was made. When it is none that vansh answers, nothing goes on the tape.
+fn vansh_turn(e: *VanshEar, wave, len, room, tape: *VanshTape, out: *VanshTurn): i64 {
     var sure = 0;
-    out.heard = vansh_ear_hear(e, wave, &sure);
+    out.heard = vansh_ear_hear(e, wave, len, room, &sure);
     out.sure = sure;
+    if (out.heard == VANSH_SOUND_OTHER) { return VANSH_TURN_NOTHING; }
     out.reply = vansh_reply(out.heard);
     out.from = tape.frames;
     var why = 0;
-    var speech = vansh_say(out.reply, &why);
+    var speech = _vansh_speech(out.heard, &why);
     out.why = why;
     if (speech == 0) { return VANSH_TURN_VOICE; }
-    if (vansh_tape_clip(tape, wave) < 0) { return VANSH_TURN_MEMORY; }
+    if (vansh_tape_clip(tape, wave, len) < 0) { return VANSH_TURN_MEMORY; }
     if (vansh_tape_silence(tape, VANSH_PAUSE) < 0) { return VANSH_TURN_MEMORY; }
+    out.said = tape.frames;
     if (vansh_tape_speech(tape, speech) < 0) { return VANSH_TURN_MEMORY; }
     if (vansh_tape_silence(tape, VANSH_PAUSE) < 0) { return VANSH_TURN_MEMORY; }
     out.frames = tape.frames - out.from;

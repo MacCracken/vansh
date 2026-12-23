@@ -164,27 +164,41 @@ fn vansh_outputs_judge(outputs, root): i64 {
     return 0;
 }
 
+# 1 when device `a` comes before device `b`: by card, then by device number.
+fn _vansh_device_before(a, b): i64 {
+    if (yukti_audio_card(a) != yukti_audio_card(b)) { return yukti_audio_card(a) < yukti_audio_card(b); }
+    return yukti_audio_device(a) < yukti_audio_device(b);
+}
+
+# yukti's devices for `direction`, in order of card and device. yukti lists them as the directory does, in no order.
+fn _vansh_devices(direction): i64 {
+    var found = yukti_audio_devices_for_direction(direction);
+    var i = 1;
+    while (i < vec_len(found)) {
+        var at = i;
+        while (at > 0) {
+            var d = vec_get(found, at);
+            var before = vec_get(found, at - 1);
+            if (_vansh_device_before(d, before) == 0) { break; }
+            vec_set(found, at, before);
+            vec_set(found, at - 1, d);
+            at = at - 1;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
 # Every output of the machine, in order of card and device, with its state: a vec of *VanshOutput.
 fn vansh_outputs(): i64 {
-    var found = yukti_audio_devices_for_direction(YUKTI_AUDIO_PLAYBACK);
+    var found = _vansh_devices(YUKTI_AUDIO_PLAYBACK);
     var outputs = vec_new();
     var i = 0;
     while (i < vec_len(found)) {
         var d = vec_get(found, i);
         var name = str_cstr(yukti_audio_name(d));
         var o: *VanshOutput = vansh_output_new(yukti_audio_card(d), yukti_audio_device(d), name);
-        if (o != 0) {
-            # yukti lists them as the directory does, in no order. Insert each in its place.
-            vec_push(outputs, o);
-            var at = vec_len(outputs) - 1;
-            while (at > 0) {
-                var before: *VanshOutput = vansh_output_at(outputs, at - 1);
-                if (before.card < o.card || (before.card == o.card && before.device < o.device)) { break; }
-                vec_set(outputs, at, before);
-                vec_set(outputs, at - 1, o);
-                at = at - 1;
-            }
-        }
+        if (o != 0) { vec_push(outputs, o); }
         i = i + 1;
     }
     vansh_outputs_judge(outputs, "/proc/asound");

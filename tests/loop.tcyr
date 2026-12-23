@@ -13,12 +13,19 @@ include "lib/shabda.cyr"
 include "lib/cmdit.cyr"
 include "src/sound.cyr"
 include "src/features.cyr"
-include "src/ear.cyr"
 include "src/reply.cyr"
 include "src/tape.cyr"
 include "src/voice.cyr"
+include "src/down.cyr"
+include "src/practice.cyr"
+include "src/conv.cyr"
+include "src/ear.cyr"
 include "src/outputs.cyr"
 include "src/speaker.cyr"
+include "src/inputs.cyr"
+include "src/gate.cyr"
+include "src/recording.cyr"
+include "src/listen.cyr"
 include "src/turn.cyr"
 include "src/cli.cyr"
 
@@ -31,15 +38,15 @@ fn test_turns(e: *VanshEar): i64 {
     said[2] = "That was two tones.";
     said[3] = "That was a steady hum.";
     var tape: *VanshTape = vansh_tape_new();
-    var wave = t_alloc(VANSH_CLIP_LEN);
+    var wave = t_alloc(VANSH_CLIP_LONG);
     var end = 0;
     var kind = 0;
     while (kind < VANSH_SOUND_COUNT) {
-        var turn = VanshTurn { 0, 0.0, 0, 0, 0, 0 };
-        vansh_sound_make(kind, wave);
-        assert_eq(vansh_turn(e, wave, tape, &turn), VANSH_TURN_OK, "a turn is taken");
+        var turn = VanshTurn { 0, 0.0, 0, 0, 0, 0, 0 };
+        var len = vansh_sound_example(kind, wave);
+        assert_eq(vansh_turn(e, wave, len, 0, tape, &turn), VANSH_TURN_OK, "a turn is taken");
         assert_eq(turn.heard, kind, "...the sound is heard as what it is");
-        assert(turn.sure > 0.5 && turn.sure <= 1.0, "...with a probability to match");
+        assert(turn.sure >= VANSH_EAR_SURE && turn.sure <= 1.0, "...with a probability to match");
         assert_eq(streq(turn.reply, said[kind]), 1, "...and answered with its sentence");
         assert_eq(turn.from, end, "...on the tape after the turn before");
         end = turn.from + turn.frames;
@@ -47,7 +54,7 @@ fn test_turns(e: *VanshEar): i64 {
         # What the turn should have put there, made without it.
         var why = 0;
         var want: *VanshTape = vansh_tape_new();
-        vansh_tape_clip(want, wave);
+        vansh_tape_clip(want, wave, len);
         vansh_tape_silence(want, 14400);
         vansh_tape_speech(want, vansh_say(said[kind], &why));
         vansh_tape_silence(want, 14400);
@@ -60,6 +67,26 @@ fn test_turns(e: *VanshEar): i64 {
     return 0;
 }
 
+# The hiss a sound was recorded in reaches the ear, which looks past it.
+fn test_hiss(e: *VanshEar): i64 {
+    test_group("a sound in a hissing room");
+    var tape: *VanshTape = vansh_tape_new();
+    var wave = t_alloc(VANSH_CLIP_LONG);
+    var hiss = t_alloc(VANSH_CLIP_LONG);
+    var room = t_alloc(VANSH_BINS);
+    var known = VanshTurn { 0, 0.0, 0, 0, 0, 0, 0 };
+    var unknown = VanshTurn { 0, 0.0, 0, 0, 0, 0, 0 };
+    var len = vansh_sound_example(VANSH_SOUND_RISING, wave);
+    t_randn(hiss, len, 1.0);
+    t_axpy(wave, hiss, 0.4, len);
+    t_fill(room, VANSH_BINS, 0.4 * 0.4 * 95.6);      # a Hann window's power: the sum of its squares
+    vansh_turn(e, wave, len, room, tape, &known);
+    vansh_turn(e, wave, len, 0, tape, &unknown);
+    assert_eq(known.heard, VANSH_SOUND_RISING, "a rising sound is heard through hiss");
+    assert(known.sure > unknown.sure + 0.05, "...and better for knowing the hiss");
+    return 0;
+}
+
 # An ear that hears everything as a falling tone: the loop must answer what it heard, and its check must notice.
 fn test_wrong_ear(e: *VanshEar): i64 {
     test_group("an ear that is wrong");
@@ -67,10 +94,10 @@ fn test_wrong_ear(e: *VanshEar): i64 {
     var kept = load64(bias);
     store64(bias, 100000.0);
     var tape: *VanshTape = vansh_tape_new();
-    var wave = t_alloc(VANSH_CLIP_LEN);
-    var turn = VanshTurn { 0, 0.0, 0, 0, 0, 0 };
-    vansh_sound_make(VANSH_SOUND_HUM, wave);
-    vansh_turn(e, wave, tape, &turn);
+    var wave = t_alloc(VANSH_CLIP_LONG);
+    var turn = VanshTurn { 0, 0.0, 0, 0, 0, 0, 0 };
+    var len = vansh_sound_example(VANSH_SOUND_HUM, wave);
+    vansh_turn(e, wave, len, 0, tape, &turn);
     assert_eq(turn.heard, VANSH_SOUND_FALLING, "a hum is heard as falling");
     assert_eq(streq(turn.reply, "That sound was falling."), 1, "...and answered as falling");
     assert_eq(_vansh_talk(e, 0, VANSH_SOUND_COUNT - 1, tape, 0), 3, "the check counts three wrong replies of four");
@@ -79,10 +106,31 @@ fn test_wrong_ear(e: *VanshEar): i64 {
     return 0;
 }
 
+# An ear whose weights are all 0 finds every sound as likely as the next, until one of them is given a bias.
+fn test_unsure_ear(): i64 {
+    test_group("an ear that is not sure");
+    var e: *VanshEar = vansh_ear_default();
+    memset(e.params, 0, e.count * 8);
+    var tape: *VanshTape = vansh_tape_new();
+    var wave = t_alloc(VANSH_CLIP_LONG);
+    var len = vansh_sound_example(VANSH_SOUND_HUM, wave);
+    var turn = VanshTurn { 0, 0.0, 0, 0, 0, 0, 0 };
+    assert_eq(vansh_turn(e, wave, len, 0, tape, &turn), VANSH_TURN_NOTHING, "a guess is not an answer");
+    assert_eq(tape.frames, 0, "...and nothing is said");
+    assert_eq(_vansh_talk(e, 0, 0, tape, 0), 1, "...which counts as wrong");
+    var bias = e.params + (e.b3 + VANSH_SOUND_HUM) * 8;
+    store64(bias, f64_ln(0.29 / 0.71 * f64_from(e.classes - 1)));
+    assert_eq(vansh_turn(e, wave, len, 0, tape, &turn), VANSH_TURN_NOTHING, "29 % sure is not enough");
+    store64(bias, f64_ln(0.31 / 0.69 * f64_from(e.classes - 1)));
+    assert_eq(vansh_turn(e, wave, len, 0, tape, &turn), VANSH_TURN_OK, "31 % is");
+    assert_eq(turn.heard, VANSH_SOUND_HUM, "...for that sound");
+    return 0;
+}
+
 fn test_exam(): i64 {
     test_group("the exam");
-    assert_eq(_vansh_passed(190), 1, "190 of 200 is enough");
-    assert_eq(_vansh_passed(189), 0, "189 is not");
+    assert_eq(_vansh_passed(140), 1, "140 of 200 is enough");
+    assert_eq(_vansh_passed(139), 0, "139 is not");
     assert_eq(_vansh_learn(0), 0, "an ear that had no lesson is not used");
     return 0;
 }
@@ -112,8 +160,10 @@ fn main(): i64 {
     assert(e != 0, "the ear learns");
     if (e != 0) {
         test_turns(e);
+        test_hiss(e);
         test_wrong_ear(e);
     }
+    test_unsure_ear();
     test_exam();
     test_verdict();
     test_version();

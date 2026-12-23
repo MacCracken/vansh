@@ -1,20 +1,19 @@
-# sound.cyr — the four sounds vansh can make and learns to recognise.
+# sound.cyr — the sounds vansh knows, by number and by name.
 #
-# They are attn11's hearing-lane sounds (its src/hearing.cyr): short 8 kHz clips told apart by how their pitch moves,
-# each drawn with a random pitch, level and phase and a little noise, so no two clips are the same. The randomness is
-# tyche's stream: after rng_seed(n) the clips that follow are the same on every run.
+# The four that have a reply differ in how their pitch moves. Anything else must not be answered.
 
 enum VanshClip {
     VANSH_CLIP_RATE = 8000;     # samples per second
-    VANSH_CLIP_LEN  = 2176;     # samples in a clip (0.272 s): 16 windows of 256, each 128 after the last
 }
 
 enum VanshSound {
-    VANSH_SOUND_RISING  = 0;    # one tone sliding up:   250-450 Hz to 1500-2100 Hz
-    VANSH_SOUND_FALLING = 1;    # one tone sliding down: 1500-2100 Hz to 250-450 Hz
-    VANSH_SOUND_TWO     = 2;    # a low tone (300-600 Hz), a short gap, a high tone (1200-2000 Hz)
-    VANSH_SOUND_HUM     = 3;    # a steady 200-400 Hz tone with its second and third harmonics
-    VANSH_SOUND_COUNT   = 4;
+    VANSH_SOUND_RISING  = 0;    # one tone sliding up
+    VANSH_SOUND_FALLING = 1;    # one tone sliding down
+    VANSH_SOUND_TWO     = 2;    # a low note, then a high one
+    VANSH_SOUND_HUM     = 3;    # one low note
+    VANSH_SOUND_COUNT   = 4;    # those have a reply
+    VANSH_SOUND_OTHER   = 4;    # anything else
+    VANSH_SOUND_KINDS   = 5;
 }
 
 # The name `--sound` takes, or 0 for a number that is no sound.
@@ -26,94 +25,17 @@ fn vansh_sound_name(kind): i64 {
     return 0;
 }
 
-# A uniform draw from [lo, hi).
-fn _vansh_between(lo: f64, hi: f64): f64 {
-    var u: f64 = rng_uniform();
-    return lo + (hi - lo) * u;
-}
-
-# Phase step, in radians per sample, of a `freq` Hz tone.
-fn _vansh_step(freq: f64): f64 {
-    return freq * 6.283185307179586 / f64_from(VANSH_CLIP_RATE);
-}
-
-# One tone sliding from f0 to f1 Hz over the clip.
-fn _vansh_slide(wave, f0: f64, f1: f64, level: f64, phase: f64): i64 {
-    var slope: f64 = (f1 - f0) / f64_from(VANSH_CLIP_LEN);
+# Scale a wave so that its loudest sample is 1. Silence stays silence. Returns the factor.
+fn _vansh_peak(wave, len): f64 {
+    var top: f64 = 0.0;
     var i = 0;
-    while (i < VANSH_CLIP_LEN) {
-        phase = phase + _vansh_step(f0 + slope * f64_from(i));
-        var s: f64 = level * f64_sin(phase);
-        store64(wave + i * 8, s);
+    while (i < len) {
+        var x: f64 = load64(wave + i * 8);
+        if (x < 0.0) { x = 0.0 - x; }
+        if (x > top) { top = x; }
         i = i + 1;
     }
-    return 0;
-}
-
-# Two tones with silence from 45 % to 55 % of the clip between them.
-fn _vansh_two_tones(wave, low: f64, high: f64, level: f64, phase: f64): i64 {
-    var gap_from = VANSH_CLIP_LEN * 45 / 100;
-    var gap_to = VANSH_CLIP_LEN * 55 / 100;
-    var i = 0;
-    while (i < VANSH_CLIP_LEN) {
-        var s: f64 = 0.0;
-        if (i < gap_from) {
-            phase = phase + _vansh_step(low);
-            s = level * f64_sin(phase);
-        } elif (i >= gap_to) {
-            phase = phase + _vansh_step(high);
-            s = level * f64_sin(phase);
-        }
-        store64(wave + i * 8, s);
-        i = i + 1;
-    }
-    return 0;
-}
-
-# A steady tone with its second and third harmonics at 1/2 and 1/3 of its level. 6/11 brings the three back to `level`.
-fn _vansh_hum(wave, freq: f64, level: f64, phase: f64): i64 {
-    var step: f64 = _vansh_step(freq);
-    var scale: f64 = level * 6.0 / 11.0;
-    var i = 0;
-    while (i < VANSH_CLIP_LEN) {
-        phase = phase + step;
-        var second: f64 = f64_sin(phase * 2.0) / 2.0;
-        var third: f64 = f64_sin(phase * 3.0) / 3.0;
-        var s: f64 = scale * (f64_sin(phase) + second + third);
-        store64(wave + i * 8, s);
-        i = i + 1;
-    }
-    return 0;
-}
-
-# Make one clip of `kind` in wave[0..VANSH_CLIP_LEN) (f64 samples; the tone is within [-1, 1], the noise on top of it
-# has sigma 0.05). Returns 0, or -1 for a number that is no sound, with the wave untouched.
-fn vansh_sound_make(kind, wave): i64 {
-    if (kind < 0 || kind >= VANSH_SOUND_COUNT) { return 0 - 1; }
-    var level: f64 = _vansh_between(0.7, 1.0);
-    var phase: f64 = _vansh_between(0.0, 6.283185307179586);
-    var low: f64 = 0.0;
-    var high: f64 = 0.0;
-    if (kind == VANSH_SOUND_TWO) {
-        low = _vansh_between(300.0, 600.0);
-        high = _vansh_between(1200.0, 2000.0);
-        _vansh_two_tones(wave, low, high, level, phase);
-    } elif (kind == VANSH_SOUND_HUM) {
-        low = _vansh_between(200.0, 400.0);
-        _vansh_hum(wave, low, level, phase);
-    } else {
-        low = _vansh_between(250.0, 450.0);
-        high = _vansh_between(1500.0, 2100.0);
-        if (kind == VANSH_SOUND_RISING) { _vansh_slide(wave, low, high, level, phase); }
-        else { _vansh_slide(wave, high, low, level, phase); }
-    }
-    var i = 0;
-    while (i < VANSH_CLIP_LEN) {
-        var noise: f64 = rng_normal();
-        var s: f64 = load64(wave + i * 8);
-        s = s + 0.05 * noise;
-        store64(wave + i * 8, s);
-        i = i + 1;
-    }
-    return 0;
+    if (top == 0.0) { return 1.0; }
+    t_scale(wave, len, f64_div(1.0, top));
+    return f64_div(1.0, top);
 }

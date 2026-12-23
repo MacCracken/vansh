@@ -20,3 +20,4 @@ Decisions about vansh — what we chose, the context, and the consequences we ac
 ## Index
 
 - [0001](0001-the-first-loop.md) — How the first loop is put together
+- [0002](0002-listening-to-a-room.md) — How it listens to a room

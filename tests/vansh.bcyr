@@ -11,51 +11,62 @@ include "lib/shabdakosh.cyr"
 include "lib/shabda.cyr"
 include "src/sound.cyr"
 include "src/features.cyr"
-include "src/ear.cyr"
 include "src/reply.cyr"
 include "src/tape.cyr"
 include "src/voice.cyr"
+include "src/down.cyr"
+include "src/practice.cyr"
+include "src/conv.cyr"
+include "src/ear.cyr"
 
 fn main(): i64 {
     alloc_init();
     rng_seed(1);
-    var wave = t_alloc(VANSH_CLIP_LEN);
+    var wave = t_alloc(VANSH_CLIP_LONG);
+    var room = t_alloc(VANSH_BINS);
     var picture = t_alloc(VANSH_FEATURES);
     var e: *VanshEar = vansh_ear_default();
     var why = 0;
-
-    var make = bench_new("make a clip");
-    bench_batch_start(make);
-    var i = 0;
-    while (i < 500) { vansh_sound_make(i % VANSH_SOUND_COUNT, wave); i = i + 1; }
-    bench_batch_stop(make, 500);
-    bench_report(make);
-
-    var look = bench_new("a clip's features");
-    bench_batch_start(look);
-    i = 0;
-    while (i < 500) { vansh_features(wave, picture); i = i + 1; }
-    bench_batch_stop(look, 500);
-    bench_report(look);
-
-    var hear = bench_new("hear a clip");
-    bench_batch_start(hear);
-    i = 0;
-    while (i < 500) { vansh_ear_hear(e, wave, 0); i = i + 1; }
-    bench_batch_stop(hear, 500);
-    bench_report(hear);
-
-    var learn = bench_new("one training step (32 clips)");
-    bench_batch_start(learn);
-    vansh_ear_train(e, 10);
-    bench_batch_stop(learn, 10);
-    bench_report(learn);
 
     var load = bench_new("load the dictionary and voice");
     bench_batch_start(load);
     vansh_voice_init();
     bench_batch_stop(load, 1);
     bench_report(load);
+
+    var tables = bench_new("the tables and sentences to practise on");
+    bench_batch_start(tables);
+    vansh_sound_init();
+    bench_batch_stop(tables, 1);
+    bench_report(tables);
+
+    var make = bench_new("make a clip");
+    bench_batch_start(make);
+    var i = 0;
+    while (i < 500) { vansh_sound_room(wave, vansh_sound_make(i % VANSH_SOUND_KINDS, wave), room); i = i + 1; }
+    bench_batch_stop(make, 500);
+    bench_report(make);
+
+    var len = vansh_sound_example(VANSH_SOUND_RISING, wave);
+    var look = bench_new("the picture of 0.6 s of sound");
+    bench_batch_start(look);
+    i = 0;
+    while (i < 500) { vansh_features(wave, len, 0, picture); i = i + 1; }
+    bench_batch_stop(look, 500);
+    bench_report(look);
+
+    var hear = bench_new("hear 0.6 s of sound");
+    bench_batch_start(hear);
+    i = 0;
+    while (i < 500) { vansh_ear_hear(e, wave, len, 0, 0); i = i + 1; }
+    bench_batch_stop(hear, 500);
+    bench_report(hear);
+
+    var learn = bench_new("the lesson");
+    bench_batch_start(learn);
+    vansh_ear_train(e, VANSH_LESSON_CLIPS, VANSH_LESSON_STEPS);
+    bench_batch_stop(learn, 1);
+    bench_report(learn);
 
     var speak = bench_new("speak a reply");
     bench_batch_start(speak);

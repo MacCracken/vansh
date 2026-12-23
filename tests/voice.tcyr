@@ -124,17 +124,17 @@ fn test_tape(): i64 {
     test_group("tape");
     assert_eq(VANSH_RESAMPLE * VANSH_CLIP_RATE, VANSH_VOICE_RATE, "six frames for each clip sample");
     var t: *VanshTape = vansh_tape_new();
-    var wave = alloc(VANSH_CLIP_LEN * 8);
+    var wave = alloc(2176 * 8);
     var i = 0;
-    while (i < VANSH_CLIP_LEN) {
-        var ramp: f64 = f64_from(i) / f64_from(VANSH_CLIP_LEN);
+    while (i < 2176) {
+        var ramp: f64 = f64_from(i) / f64_from(2176);
         store64(wave + i * 8, ramp);
         i = i + 1;
     }
     assert_eq(vansh_tape_silence(t, 10), 0, "silence goes on");
     assert_eq(t.frames, 10, "...as many frames as asked for");
-    assert_eq(vansh_tape_clip(t, wave), 0, "a clip goes on");
-    assert_eq(t.frames, 10 + VANSH_CLIP_LEN * 6, "...at six frames a sample");
+    assert_eq(vansh_tape_clip(t, wave, 2176), 0, "a clip goes on");
+    assert_eq(t.frames, 10 + 2176 * 6, "...at six frames a sample");
     assert_eq(left(t, 5), 0, "the silence is silent");
     # A tenth of the ramp: sample 1000 is 1000 / 2176, and three frames on is halfway to sample 1001.
     assert_eq(left(t, 10 + 6000), 1506, "a clip sample is a tenth of its level");
@@ -145,10 +145,10 @@ fn test_tape(): i64 {
 
     # All at full level but sample 1000, which is 0. A tenth of full scale is 3277.
     i = 0;
-    while (i < VANSH_CLIP_LEN) { store64(wave + i * 8, 1.0); i = i + 1; }
+    while (i < 2176) { store64(wave + i * 8, 1.0); i = i + 1; }
     store64(wave + 1000 * 8, 0.0);
     var flat = t.frames;
-    vansh_tape_clip(t, wave);
+    vansh_tape_clip(t, wave, 2176);
     assert_eq(left(t, flat), 0, "a clip loud from its first sample still starts from silence");
     assert_eq(left(t, flat + 120), 1638, "...is halfway up 2.5 ms on");
     assert_eq(left(t, flat + 240), 3277, "...and all the way after 5");

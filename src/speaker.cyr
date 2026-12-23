@@ -1,8 +1,9 @@
 # speaker.cyr — playing the tape through vani, on one of the outputs in src/outputs.cyr.
 #
 # On Linux vani drives an ALSA device directly, so another program holding it (a sound server playing something) makes
-# it busy. A conversation is one stream: a monitor can take a moment to start on a new one and lose what it began with,
-# so it opens with silence and does not stop between turns.
+# it busy. A monitor can take a moment to start on a new stream and lose what it began with, so each opens with silence.
+# The sounds vansh makes and answers itself are one stream, without a stop between turns; with a microphone every reply
+# is one of its own.
 
 enum VanshSpeaker {
     VANSH_CARDS = 32;           # card numbers Linux gives out
@@ -88,14 +89,18 @@ fn vansh_speaker_play(d, pcm, frames): i64 {
     return 0;
 }
 
+var _vansh_lead = 0;            # the silence a stream starts with, made once
+
 # Start a stream, with its opening silence. 0, or vani's error code.
 fn vansh_speaker_start(d): i64 {
     var tag, ready = vani_prepare(d);
     if (is_ok(tag) == 0) { return vani_err_code(ready); }
-    var silence = alloc(VANSH_LEAD * VANSH_FRAME);
-    if (silence == 0) { return 0; }
-    memset(silence, 0, VANSH_LEAD * VANSH_FRAME);
-    return vansh_speaker_play(d, silence, VANSH_LEAD);
+    if (_vansh_lead == 0) {
+        _vansh_lead = alloc(VANSH_LEAD * VANSH_FRAME);
+        if (_vansh_lead == 0) { return 0; }
+        memset(_vansh_lead, 0, VANSH_LEAD * VANSH_FRAME);
+    }
+    return vansh_speaker_play(d, _vansh_lead, VANSH_LEAD);
 }
 
 # Wait until everything played has been heard, which ends the stream. 0, or vani's error code.

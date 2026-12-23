@@ -1,16 +1,26 @@
-# hostile.fcyr — clips no sound generator would make. The ear must still give a probability, the tape's frame
-# at each sample must be the one the clip calls for (held to 16 bits, silent where it is not a number), and nothing may
-# crash. Between samples the tape is voice.tcyr's to check.
-# vansh reads no files, so its samples are the only outside data it will meet (a microphone's, in a later version).
-# Seeded, so a failure repeats.
+# hostile.fcyr — clips no sound generator would make, of any length and in any room. The ear must still give a
+# probability, the tape's frame at each sample must be the one the clip calls for (held to 16 bits, silent where it is
+# not a number), and nothing may crash. Between samples the tape is voice.tcyr's to check. The microphone and WAV files
+# only ever give whole numbers, which gate.tcyr covers; this is what lies past them. Seeded, so a failure repeats.
 
 include "lib/tyche.cyr"
 include "lib/rosnet.cyr"
 include "lib/hisab.cyr"
+include "lib/goonj.cyr"
+include "lib/naad.cyr"
+include "lib/svara.cyr"
+include "lib/varna.cyr"
+include "lib/shabdakosh.cyr"
+include "lib/shabda.cyr"
 include "src/sound.cyr"
 include "src/features.cyr"
-include "src/ear.cyr"
+include "src/reply.cyr"
 include "src/tape.cyr"
+include "src/voice.cyr"
+include "src/down.cyr"
+include "src/practice.cyr"
+include "src/conv.cyr"
+include "src/ear.cyr"
 
 # One sample: mostly noise, sometimes 0, subnormal, huge, infinite or not a number.
 fn hostile_sample(mood): i64 {
@@ -55,23 +65,31 @@ fn main(): i64 {
     alloc_init();
     rng_seed(99);
     var e: *VanshEar = vansh_ear_default();
-    var wave = t_alloc(VANSH_CLIP_LEN);
+    var wave = t_alloc(9001);
+    var room = t_alloc(VANSH_BINS);
     var tape: *VanshTape = vansh_tape_new();
     var failed = 0;
     var round = 0;
     while (round < 200) {
         var i = 0;
-        while (i < VANSH_CLIP_LEN) { store64(wave + i * 8, hostile_sample(round % 8)); i = i + 1; }
+        var len = VANSH_WINDOW + _vansh_pick(9000 - VANSH_WINDOW);
+        while (i < len) { store64(wave + i * 8, hostile_sample(round % 8)); i = i + 1; }
+        i = 0;
+        while (i < VANSH_BINS) {
+            var hiss: f64 = _vansh_about(0.000000001, 1000000000.0);
+            store64(room + i * 8, hiss);
+            i = i + 1;
+        }
         var chance = 0;
-        vansh_ear_hear(e, wave, &chance);
+        vansh_ear_hear(e, wave, len, if (round % 3 == 0) { 0 } else { room }, &chance);
         var sure: f64 = chance;
         if (finite(chance) == 0) { failed = failed + 1; }
         elif (sure < 0.0 || sure > 1.0) { failed = failed + 1; }
         tape.frames = 0;
-        if (vansh_tape_clip(tape, wave) < 0) { failed = failed + 1; }
-        if (tape.frames != VANSH_CLIP_LEN * VANSH_RESAMPLE) { failed = failed + 1; }
+        if (vansh_tape_clip(tape, wave, len) < 0) { failed = failed + 1; }
+        if (tape.frames != len * VANSH_RESAMPLE) { failed = failed + 1; }
         i = 40;                                               # past the fade in, and short of the fade out
-        while (i < VANSH_CLIP_LEN - 40) {
+        while (i < len - 40) {
             if (frame_right(wave, tape, i) == 0) { failed = failed + 1; }
             i = i + 1;
         }

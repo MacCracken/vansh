@@ -1,0 +1,241 @@
+# listen.cyr — listening to a microphone, or to a WAV file as if it were one, a sound at a time.
+
+enum VanshListening {
+    VANSH_PIECE        = 480;   # frames taken at a time: 10 ms
+    VANSH_LISTEN_ROOM  = 28800; # frames of the room listened to first: 0.6 s, enough for the gate to learn it
+    VANSH_LISTEN_SOUND = 1;     # vansh_listen found a sound
+    VANSH_LISTEN_END   = 0;     # the recording is over
+    VANSH_LISTEN_ERROR = -1;    # the microphone stopped; vani's code is in `why`
+}
+
+# What is being listened to.
+struct VanshSource {
+    mic: i64;                   # vani's handle, or 0 for a recording
+    pcm: i64;                   # the recording's samples, or space for a piece from the microphone
+    frames: i64;                # frames in the recording
+    at: i64;                    # frames of it already taken
+    channels: i64;
+    bits: i64;
+    channel: i64;               # the one listened to: the loudest, since an unused socket is silent
+    piece: i64;                 # f64[VANSH_PIECE]: that channel of a piece
+    low: i64;                   # f64[2 * VANSH_STEP]: sound at 8 kHz that does not fill a step yet
+    count: i64;                 # samples of it
+    down: *VanshDown;
+    gate: *VanshGate;
+    room: i64;                  # f64[VANSH_BINS]: the room's power at each pitch, in the sound last found
+    why: i64;
+}
+
+fn _vansh_source_alloc(): *VanshSource { return alloc(sizeof(VanshSource)); }
+
+fn _vansh_source_new(channels, bits): *VanshSource {
+    var s: *VanshSource = _vansh_source_alloc();
+    if (s == 0) { return 0; }
+    s.mic = 0;
+    s.pcm = 0;
+    s.frames = 0;
+    s.at = 0;
+    s.channels = channels;
+    s.bits = bits;
+    s.channel = 0;
+    s.piece = t_alloc(VANSH_PIECE);
+    s.low = t_alloc(2 * VANSH_STEP);
+    s.count = 0;
+    s.down = vansh_down_new();
+    s.gate = vansh_gate_new();
+    s.room = t_alloc(VANSH_BINS);
+    s.why = 0;
+    if (s.down == 0 || s.gate == 0) { return 0; }
+    return s;
+}
+
+# Take the next piece, and put its sound at 8 kHz after what is in `low`. Returns VANSH_LISTEN_SOUND when it did.
+fn _vansh_source_piece(s: *VanshSource): i64 {
+    var pcm = s.pcm;
+    if (s.mic != 0) {
+        s.why = vansh_mic_read(s.mic, pcm, VANSH_PIECE);
+        if (s.why != 0) { return VANSH_LISTEN_ERROR; }
+    } else {
+        if (s.at + VANSH_PIECE > s.frames) { return VANSH_LISTEN_END; }
+        pcm = pcm + s.at * s.channels * s.bits / 8;
+        s.at = s.at + VANSH_PIECE;
+    }
+    var i = 0;
+    while (i < VANSH_PIECE) {
+        store64(s.piece + i * 8, vansh_mic_sample(pcm, i * s.channels + s.channel, s.bits));
+        i = i + 1;
+    }
+    s.count = s.count + vansh_down_take(s.down, s.piece, VANSH_PIECE, s.low + s.count * 8);
+    return VANSH_LISTEN_SOUND;
+}
+
+# Drop the first step of what is in `low`.
+fn _vansh_source_step(s: *VanshSource): i64 {
+    s.count = s.count - VANSH_STEP;
+    memmove(s.low, s.low + VANSH_STEP * 8, s.count * 8);
+    return 0;
+}
+
+# How loud one step is, from 0 for -100 dB or less to 100 for full scale.
+fn _vansh_step_level(step): i64 {
+    var sum: f64 = 0.0;
+    var i = 0;
+    while (i < VANSH_STEP) {
+        var x: f64 = _vansh_sample(load64(step + i * 8));
+        sum = sum + x * x;
+        i = i + 1;
+    }
+    var level: f64 = 100.0 + vansh_decibels(f64_sqrt(sum / f64_from(VANSH_STEP)));
+    if (level < 0.0) { return 0; }
+    if (level > 100.0) { return 100; }
+    return f64_to(level);
+}
+
+# Start the recording again from its beginning.
+fn _vansh_source_rewind(s: *VanshSource): i64 {
+    s.at = 0;
+    s.count = 0;
+    vansh_down_reset(s.down);
+    vansh_gate_reset(s.gate);
+    return 0;
+}
+
+# Learn the room of a recording from all of it: a recording can start with a sound, and then has no quiet beginning to
+# learn from. The room is what is at most 3 dB louder than the quietest tenth. One too short to have a step teaches
+# nothing.
+fn _vansh_source_room(s: *VanshSource): i64 {
+    var g: *VanshGate = s.gate;
+    var tally: i64[101];                             # steps at each level
+    var i = 0;
+    while (i <= 100) { tally[i] = 0; i = i + 1; }
+    var steps = 0;
+    while (_vansh_source_piece(s) == VANSH_LISTEN_SOUND) {
+        while (s.count >= VANSH_STEP) {
+            var level = _vansh_step_level(s.low);
+            tally[level] = tally[level] + 1;
+            steps = steps + 1;
+            _vansh_source_step(s);
+        }
+    }
+    _vansh_source_rewind(s);
+    var below = 0;
+    var most = 0;
+    while (most < 100 && below + tally[most] <= steps / 10) { below = below + tally[most]; most = most + 1; }
+    most = most + 3;
+    var quiet = 0;                                   # quiet steps in a row, for windows with nothing but the room
+    while (_vansh_source_piece(s) == VANSH_LISTEN_SOUND) {
+        while (s.count >= VANSH_STEP) {
+            quiet = if (_vansh_step_level(s.low) <= most) { quiet + 1 } else { 0 };
+            _vansh_gate_take(g, s.low);
+            if (quiet >= VANSH_GATE_FILL) { vansh_gate_learn(g); }
+            _vansh_source_step(s);
+        }
+    }
+    _vansh_source_rewind(s);
+    # However little quiet there was, no more is learned from the start of the recording, which may be a sound.
+    if (g.heard > 0) { g.heard = VANSH_GATE_LEARN; }
+    return 0;
+}
+
+# Listen to a recording. 0 without memory.
+fn vansh_source_recording(r: *VanshRecording): *VanshSource {
+    var s: *VanshSource = _vansh_source_new(r.channels, r.bits);
+    var m: *VanshLoudness = vansh_loudness_new(r.channels, r.bits);
+    if (s == 0 || m == 0) { return 0; }
+    s.pcm = r.pcm;
+    s.frames = r.frames;
+    vansh_loudness_add(m, r.pcm, r.frames);
+    s.channel = vansh_loudness_channel(m);
+    _vansh_source_room(s);
+    return s;
+}
+
+# Scale the gate's clip so that its loudest sample is 1, as in the sounds vansh makes, and put the room as loud as it is
+# in the scaled clip at `room` (f64[VANSH_BINS]).
+fn _vansh_full_height(g: *VanshGate, room): i64 {
+    var by: f64 = _vansh_peak(vansh_gate_clip(g), g.len);
+    t_copy(room, g.room, VANSH_BINS);
+    t_scale(room, VANSH_BINS, by * by);
+    return 0;
+}
+
+# Listen until there has been a sound. Returns VANSH_LISTEN_SOUND, with the sound at vansh_gate_clip(s.gate) for
+# s.gate.len samples and the room it was made in at s.room, both until the next call; or VANSH_LISTEN_END or
+# VANSH_LISTEN_ERROR.
+fn vansh_listen(s: *VanshSource): i64 {
+    var r = _vansh_listen_on(s);
+    var g: *VanshGate = s.gate;
+    if (r != VANSH_LISTEN_END || g.open == 0) { return r; }
+    # A recording that stops right after a sound, or during one, ends that sound too.
+    var found = _vansh_gate_cut(g);
+    vansh_gate_reset(g);
+    if (found == 0) { return VANSH_LISTEN_END; }
+    _vansh_full_height(g, s.room);
+    return VANSH_LISTEN_SOUND;
+}
+
+# The same, but a sound that has not ended when the frames run out stays open.
+fn _vansh_listen_on(s: *VanshSource): i64 {
+    while (1 == 1) {
+        var r = _vansh_source_piece(s);
+        if (r != VANSH_LISTEN_SOUND) { return r; }
+        if (s.count >= VANSH_STEP) {
+            var found = vansh_gate_hear(s.gate, s.low);
+            _vansh_source_step(s);
+            if (found == 1) {
+                _vansh_full_height(s.gate, s.room);
+                return VANSH_LISTEN_SOUND;
+            }
+        }
+    }
+    return VANSH_LISTEN_END;
+}
+
+# Where in the recording the sound last found starts, in seconds.
+fn vansh_listen_at(s: *VanshSource): f64 {
+    var g: *VanshGate = s.gate;
+    return f64_div(f64_from(s.at / VANSH_PIECE - g.ago), 100.0);
+}
+
+# Listen to the microphone `d`, which vansh_mic_open opened. Once it has settled, 0.6 s of it tell which channel it is
+# on and how loud the room is, so a sound can be noticed as soon as this returns. 0 with vani's error code at *why.
+fn vansh_source_mic(d, why): *VanshSource {
+    var fmt = vani_format_get(d);
+    var s: *VanshSource = _vansh_source_new(vani_format_channels(fmt), vani_format_bit_depth(fmt));
+    var m: *VanshLoudness = vansh_loudness_new(vani_format_channels(fmt), vani_format_bit_depth(fmt));
+    var room = alloc(VANSH_LISTEN_ROOM * vansh_mic_frame(d));
+    store64(why, VANI_ERR_READ);
+    if (s == 0 || m == 0 || room == 0) { return 0; }
+    s.pcm = room;
+    s.frames = VANSH_LISTEN_ROOM;
+    var code = vansh_mic_read(d, room, VANSH_LEVEL_SKIP);
+    if (code == 0) { code = vansh_mic_read(d, room, VANSH_LISTEN_ROOM); }
+    store64(why, code);
+    if (code != 0) { return 0; }
+    vansh_loudness_add(m, room, VANSH_LISTEN_ROOM);
+    s.channel = vansh_loudness_channel(m);
+    # Until its handle is set this is a recording: what was just recorded.
+    var heard = VANSH_LISTEN_SOUND;
+    while (heard == VANSH_LISTEN_SOUND) { heard = _vansh_listen_on(s); }
+    s.mic = d;
+    return s;
+}
+
+# Throw away what the microphone recorded since the last sound: vansh's own voice. 0, or vani's error code.
+fn vansh_listen_again(s: *VanshSource): i64 {
+    if (s.mic == 0) { return 0; }
+    vani_drop(s.mic);
+    var tag, ready = vani_prepare(s.mic);
+    if (is_ok(tag) == 0) { return vani_err_code(ready); }
+    s.count = 0;
+    vansh_down_reset(s.down);
+    vansh_gate_reset(s.gate);
+    # The last of the voice may still be on its way through a monitor, and the converter has to settle again.
+    var i = 0;
+    while (i < VANSH_LEVEL_SKIP / VANSH_PIECE) {
+        var code = vansh_mic_read(s.mic, s.pcm, VANSH_PIECE);
+        if (code != 0) { return code; }
+        i = i + 1;
+    }
+    return 0;
+}

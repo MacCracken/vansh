@@ -4,6 +4,33 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
+vansh listens. It hears people through a microphone, and has learned to say nothing to what it does not know.
+
+### Added
+- `--listen`: a live conversation through the loudest sound input, until Ctrl-C. vansh learns what the room sounds like
+  in its first second, notices a sound that stands out from that at any one pitch, and answers when it is over. It does
+  not listen while it speaks, and it keeps no sound.
+- `--hear FILE`: the same with a 48 kHz WAV file (16, 24 or 32 bits, up to 256 MB) in place of the microphone.
+- `--inputs` lists the sound inputs and how loud each is; with `--unmute` it turns recording on where it is off.
+  `--meter` shows the loudest one for ten seconds; with `--boost` it turns the microphone's amplifier up.
+- "None of these": the ear has a fifth answer beside its four sounds, and vansh does not reply to it.
+
+### Changed
+- The ear learns from sounds that vary as a mouth, a room and a microphone do, on a picture of 12 steps of time by 24
+  of pitch, with the room's hiss taken out. On 600 test sounds it had not met, in three strengths of hiss, it is right
+  about 92 % (91.5 to 93.5 % over six seeds) and speaks a wrong answer to 4 %. The ear of 0.1.0 was right about 30 %
+  and spoke a wrong answer to 69 %. The test sounds were made by a separate program, which is not in this repository.
+- The lesson at startup takes about 7 s, or up to 14 s on a busy machine, up from 3.5 s: 240 steps on 4,800 sounds. The
+  network has 7,013 parameters.
+- `src/conv.cyr` has the convolutions. They give rosnet's numbers in about a fifth of the time on a batch of 32.
+- The sounds vansh makes last 0.6 s, up from 0.27 s.
+
+### Not verified
+- Any microphone but one: a headset in the front socket of one x86_64 machine. USB microphones have not been tried.
+- Humming through that headset, which passes on so little of a hum that it is hardly above the hiss.
+
 ## [0.1.0] - 2026-12-22
 
 The talk loop, closed, without a microphone: vansh makes a sound, recognises it, and answers in words.

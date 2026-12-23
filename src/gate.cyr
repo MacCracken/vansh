@@ -1,0 +1,301 @@
+# gate.cyr — noticing a sound in what a microphone hears all the time, and cutting it out for the ear.
+#
+# The recording is looked at in steps of 10 ms. A microphone hisses, and a whistle can be hardly louder than all of the
+# hiss together. At its own pitch it is far louder, so the gate looks at every pitch by itself: while nothing happens it
+# follows how strong the room is at each. A sound starts when three steps in a row stand well above that at some pitch,
+# and ends when a quarter of a second does not: the pause between two notes is shorter. The ear gets the sound without
+# the silence around it, and at most 3 s of it.
+
+enum VanshGateSize {
+    VANSH_STEP       = 80;      # samples in a step: 10 ms
+    VANSH_GATE_FILL  = 4;       # steps until a window holds only new samples
+    VANSH_GATE_LEARN = 50;      # steps the gate first listens to the room for
+    VANSH_GATE_LOW   = 4;       # the lowest FFT bin looked at: 125 Hz, above the mains
+    VANSH_GATE_HIGH  = 115;     # and the highest: 3.6 kHz, of which the filter of down.cyr leaves half
+    VANSH_GATE_START = 3;       # loud steps in a row that start a sound
+    VANSH_GATE_END   = 25;      # steps without a loud one that end it
+    VANSH_GATE_LATE  = 3;       # steps a sound that is over still shows in the windows
+    VANSH_GATE_EDGE  = 2;       # steps kept before and after the sound
+    VANSH_GATE_LEAST = 12;      # loud part of the shortest sound, in steps; anything less is a click
+    VANSH_GATE_STEPS = 300;     # steps the ear gets at most
+    VANSH_GATE_LONG  = 1000;    # steps after which a sound that goes on is the room's new background: 10 s
+    VANSH_GATE_BACK  = 5;       # steps without that background that bring the room before it back
+    VANSH_CLIP_MOST  = 24000;   # samples in VANSH_GATE_STEPS
+    VANSH_GATE_CLICK = 2;       # _vansh_gate_part: the loudest thing was a click
+}
+
+# How far above the room a step must stand to be loud, in dB. Hiss alone does that in one step of 5000 and never in
+# three in a row: not once in ten minutes.
+var VANSH_GATE_ABOVE: f64 = 10.0;
+
+# The part of the way the room moves towards each quiet step. A hum can take a second to swell, and a room that moved
+# faster would swell with it.
+var VANSH_GATE_PACE: f64 = 0.004;
+
+struct VanshGate {
+    room: i64;                  # f64[VANSH_BINS]: the room's power at each pitch
+    heard: i64;                 # steps it has learned the room from: with VANSH_GATE_LEARN of them it knows it
+    old: i64;                   # f64[VANSH_BINS]: the room as it was before a sound that went on became part of it
+    over: i64;                  # 1 while that sound is part of the room
+    gone: i64;                  # steps in a row it has not been there for
+    fill: i64;                  # steps still to come before `window` holds only new samples
+    window: i64;                # f64[VANSH_WINDOW]: the newest samples
+    power: i64;                 # f64[VANSH_BINS]: their power at each pitch
+    past: i64;                  # f64[VANSH_BINS]: the same one step ago
+    sum: i64;                   # f64[VANSH_BINS]: the powers of all steps of the sound so far
+    before: i64;                # f64[5 * VANSH_STEP]: the last five steps, oldest first, while nothing happens
+    above: i64;                 # f64[5]: and how far each stands above the room
+    run: i64;                   # loud steps in a row, while nothing happens
+    open: i64;                  # 1 during a sound
+    clip: i64;                  # f64[VANSH_CLIP_MOST]: the sound so far
+    levels: i64;                # f64[VANSH_GATE_STEPS]: how far each of its steps stands above the room, in dB
+    steps: i64;                 # its steps, counted on past those kept
+    quiet: i64;                 # steps since the last loud one
+    from: i64;                  # where in `clip` a finished sound is: its first sample
+    len: i64;                   # and how many it has
+    ago: i64;                   # the steps from its first sample to the newest heard
+}
+
+fn _vansh_gate_alloc(): *VanshGate { return alloc(sizeof(VanshGate)); }
+
+# Wait for a new sound, knowing the room as before.
+fn vansh_gate_reset(g: *VanshGate): i64 {
+    g.fill = VANSH_GATE_FILL;
+    g.run = 0;
+    g.open = 0;
+    g.steps = 0;
+    g.quiet = 0;
+    memset(g.before, 0, 5 * VANSH_STEP * 8);
+    memset(g.above, 0, 5 * 8);
+    return 0;
+}
+
+# A gate that has not heard the room yet, or 0 without memory.
+fn vansh_gate_new(): *VanshGate {
+    var g: *VanshGate = _vansh_gate_alloc();
+    if (g == 0) { return 0; }
+    _vansh_features_init();
+    g.room = t_alloc(VANSH_BINS);
+    g.heard = 0;
+    g.old = t_alloc(VANSH_BINS);
+    g.over = 0;
+    g.gone = 0;
+    g.window = t_alloc(VANSH_WINDOW);
+    g.power = t_alloc(VANSH_BINS);
+    g.past = t_alloc(VANSH_BINS);
+    g.sum = t_alloc(VANSH_BINS);
+    g.before = t_alloc(5 * VANSH_STEP);
+    g.above = t_alloc(5);
+    g.clip = t_alloc(VANSH_CLIP_MOST);
+    g.levels = t_alloc(VANSH_GATE_STEPS);
+    g.from = 0;
+    g.len = 0;
+    g.ago = 0;
+    vansh_gate_reset(g);
+    return g;
+}
+
+# The room's power in bin k. Digital silence counts as hiss at -100 dB, or the faintest sound after it would stand
+# infinitely far above it.
+fn _vansh_gate_room(g: *VanshGate, k): f64 {
+    var p: f64 = load64(g.room + k * 8);
+    if (p < 0.00000001) { return 0.00000001; }
+    return p;
+}
+
+# Take the next VANSH_STEP samples into the window, and work out its power at each pitch.
+fn _vansh_gate_take(g: *VanshGate, step): i64 {
+    memmove(g.window, g.window + VANSH_STEP * 8, (VANSH_WINDOW - VANSH_STEP) * 8);
+    memcpy(g.window + (VANSH_WINDOW - VANSH_STEP) * 8, step, VANSH_STEP * 8);
+    var old = g.past;
+    g.past = g.power;
+    g.power = old;
+    _vansh_spectra(g.window, g.window);
+    memcpy(g.power, _vansh_power, VANSH_BINS * 8);
+    if (g.fill > 0) { g.fill = g.fill - 1; }
+    return 0;
+}
+
+# How far the last two steps together stand above the room, in dB, at the pitch where that is most.
+fn _vansh_gate_above(g: *VanshGate): f64 {
+    var most: f64 = 0.0;
+    var k = VANSH_GATE_LOW;
+    while (k <= VANSH_GATE_HIGH) {
+        var now: f64 = load64(g.power + k * 8);
+        var then: f64 = load64(g.past + k * 8);
+        var times: f64 = (now + then) * 0.5 / _vansh_gate_room(g, k);
+        if (times > most) { most = times; }
+        k = k + 1;
+    }
+    return vansh_decibels(f64_sqrt(most));
+}
+
+# Move the room towards the last step's power by the part `by` of the difference.
+fn _vansh_gate_follow(g: *VanshGate, by: f64): i64 {
+    var k = 0;
+    while (k < VANSH_BINS) {
+        var p: f64 = load64(g.power + k * 8);
+        var r: f64 = load64(g.room + k * 8);
+        store64(g.room + k * 8, r + (p - r) * by);
+        k = k + 1;
+    }
+    return 0;
+}
+
+# A sound that went on is part of the room now: a fan, or music. What is there all the time is not a sound to answer.
+fn _vansh_gate_stay(g: *VanshGate): i64 {
+    if (g.over == 0) { memcpy(g.old, g.room, VANSH_BINS * 8); }
+    memcpy(g.room, g.sum, VANSH_BINS * 8);
+    t_scale(g.room, VANSH_BINS, f64_div(1.0, f64_from(g.steps - 5)));
+    g.over = 1;
+    g.gone = 0;
+    vansh_gate_reset(g);
+    return 0;
+}
+
+# How strong a power per pitch is over all the pitches looked at.
+fn _vansh_gate_total(power): f64 {
+    var sum: f64 = 0.0;
+    var k = VANSH_GATE_LOW;
+    while (k <= VANSH_GATE_HIGH) {
+        var p: f64 = load64(power + k * 8);
+        sum = sum + p;
+        k = k + 1;
+    }
+    return sum;
+}
+
+# When the sound that became part of the room has stopped, the room is again what it was before: without this nothing
+# softer than that sound would be noticed for seconds. It has stopped when a few steps in a row are nearer to the old
+# room than to this one.
+fn _vansh_gate_back(g: *VanshGate): i64 {
+    var now: f64 = _vansh_gate_total(g.power);
+    var old: f64 = _vansh_gate_total(g.old);
+    var with: f64 = _vansh_gate_total(g.room);
+    g.gone = if (now * now < old * with) { g.gone + 1 } else { 0 };
+    if (g.gone < VANSH_GATE_BACK) { return 0; }
+    memcpy(g.room, g.old, VANSH_BINS * 8);
+    g.over = 0;
+    vansh_gate_reset(g);                             # the click it stopped with is not a sound either
+    return 1;
+}
+
+# Learn the room from one more step. The room is the mean of all it has learned from.
+fn vansh_gate_learn(g: *VanshGate): i64 {
+    g.heard = g.heard + 1;
+    _vansh_gate_follow(g, f64_div(1.0, f64_from(g.heard)));
+    return 0;
+}
+
+# Put one step of sound at the end of the clip, if there is room for it.
+fn _vansh_gate_keep(g: *VanshGate, step, above: f64): i64 {
+    if (g.steps < VANSH_GATE_STEPS) {
+        memcpy(g.clip + g.steps * VANSH_STEP * 8, step, VANSH_STEP * 8);
+        store64(g.levels + g.steps * 8, above);
+    }
+    g.steps = g.steps + 1;
+    return 0;
+}
+
+# The sound is over. Find its loud part, from the first to the last step within 22 dB of its loudest and still loud,
+# and set `from` and `len` to that with an edge on either side. Returns 1, or 0 when there were only clicks.
+fn _vansh_gate_cut(g: *VanshGate): i64 {
+    while (1 == 1) {
+        var r = _vansh_gate_part(g);
+        if (r != VANSH_GATE_CLICK) { return r; }
+    }
+    return 0;
+}
+
+# The same for the loudest thing in it. When that is a click it is taken out and VANSH_GATE_CLICK returned: a knock on
+# the desk during a hum is louder than the hum, which is the next loudest.
+fn _vansh_gate_part(g: *VanshGate): i64 {
+    var steps = if (g.steps < VANSH_GATE_STEPS) { g.steps } else { VANSH_GATE_STEPS };
+    var loudest: f64 = 0.0;
+    var i = 0;
+    while (i < steps) {
+        var a: f64 = load64(g.levels + i * 8);
+        if (a > loudest) { loudest = a; }
+        i = i + 1;
+    }
+    var enough: f64 = loudest - 22.0;
+    if (enough < VANSH_GATE_ABOVE) { enough = VANSH_GATE_ABOVE; }
+    var first = steps;
+    var last = 0 - 1;
+    i = 0;
+    while (i < steps) {
+        var b: f64 = load64(g.levels + i * 8);
+        if (b >= enough) {
+            if (first == steps) { first = i; }
+            last = i;
+        }
+        i = i + 1;
+    }
+    if (last < 0) { return 0; }
+    var end = if (g.steps <= VANSH_GATE_STEPS) { last - VANSH_GATE_LATE } else { last };
+    if (end - first + 1 < VANSH_GATE_LEAST) {
+        memset(g.levels + first * 8, 0, (last - first + 1) * 8);
+        return VANSH_GATE_CLICK;
+    }
+    last = end;
+    first = first - VANSH_GATE_EDGE;
+    last = last + VANSH_GATE_EDGE;
+    if (first < 0) { first = 0; }
+    if (last > steps - 1) { last = steps - 1; }
+    g.from = first * VANSH_STEP;
+    g.len = (last - first + 1) * VANSH_STEP;
+    g.ago = g.steps - first;
+    return 1;
+}
+
+# A sound has started: the clip begins with the last five steps.
+fn _vansh_gate_open(g: *VanshGate): i64 {
+    g.open = 1;
+    g.steps = 0;
+    g.quiet = 0;
+    memset(g.sum, 0, VANSH_BINS * 8);
+    var i = 0;
+    while (i < 5) {
+        _vansh_gate_keep(g, g.before + i * VANSH_STEP * 8, load64(g.above + i * 8));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Hear the next VANSH_STEP samples. Returns 1 when they end a sound: it is g.len samples at vansh_gate_clip(g), until
+# the next step is heard. Otherwise 0.
+fn vansh_gate_hear(g: *VanshGate, step): i64 {
+    _vansh_gate_take(g, step);
+    if (g.fill > 0) { return 0; }
+    if (g.heard < VANSH_GATE_LEARN) { vansh_gate_learn(g); return 0; }
+    if (g.over == 1 && _vansh_gate_back(g) == 1) { return 0; }
+    var above: f64 = _vansh_gate_above(g);
+    var loud = above > VANSH_GATE_ABOVE;
+    if (g.open == 0) {
+        memmove(g.before, g.before + VANSH_STEP * 8, 4 * VANSH_STEP * 8);
+        memcpy(g.before + 4 * VANSH_STEP * 8, step, VANSH_STEP * 8);
+        memmove(g.above, g.above + 8, 4 * 8);
+        store64(g.above + 4 * 8, above);
+        if (loud == 0) {
+            g.run = 0;
+            _vansh_gate_follow(g, VANSH_GATE_PACE);
+            return 0;
+        }
+        g.run = g.run + 1;
+        if (g.run >= VANSH_GATE_START) { _vansh_gate_open(g); }
+        return 0;
+    }
+    _vansh_gate_keep(g, step, above);
+    t_add_into(g.sum, g.power, VANSH_BINS);
+    g.quiet = if (loud == 1) { 0 } else { g.quiet + 1 };
+    if (g.quiet >= VANSH_GATE_END) {
+        var found = _vansh_gate_cut(g);
+        vansh_gate_reset(g);
+        return found;
+    }
+    if (g.steps >= VANSH_GATE_LONG && g.quiet == 0) { _vansh_gate_stay(g); }
+    return 0;
+}
+
+# The finished sound's first sample.
+fn vansh_gate_clip(g: *VanshGate): i64 { return g.clip + g.from * 8; }

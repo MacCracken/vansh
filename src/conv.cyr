@@ -1,0 +1,127 @@
+# conv.cyr — a 3x3 convolution over many pictures at once.
+#
+# rosnet's gives the same numbers and is laid out picture by picture. Here the same place of all pictures lies together,
+# x[channel][row][band][picture], so a weight meets a whole batch in one vector operation; on 32 pictures that is
+# several times as fast, and nearly all of a lesson is spent here.
+
+# dst[i] += a * src[i] for n numbers.
+fn _vansh_axpy(dst, src, a: f64, n): i64 {
+    if (n % 4 == 0) { f64v_axpy(dst, src, a, n); return 0; }
+    var i = 0;
+    while (i < n) {
+        var x: f64 = load64(src + i * 8);
+        var y: f64 = load64(dst + i * 8);
+        store64(dst + i * 8, y + a * x);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The sum of a[i] * b[i] over n numbers.
+fn _vansh_dot(a, b, n): f64 {
+    var sum: f64 = 0.0;
+    if (n % 4 == 0) { sum = f64v_dot(a, b, n); return sum; }
+    var i = 0;
+    while (i < n) {
+        var x: f64 = load64(a + i * 8);
+        var y: f64 = load64(b + i * 8);
+        sum = sum + x * y;
+        i = i + 1;
+    }
+    return sum;
+}
+
+# Turn a table of `rows` x `cols` numbers on its side: to[col][row] = from[row][col].
+fn vansh_transpose(to, from, rows, cols): i64 {
+    var r = 0;
+    while (r < rows) {
+        var c = 0;
+        while (c < cols) {
+            store64(to + (c * rows + r) * 8, load64(from + (r * cols + c) * 8));
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    return 0;
+}
+
+# One convolution of n pictures: x is cin channels of rows x bands, y is cout channels of that divided by `stride`, with
+# a border of zeros around x. The weights are w[cout][cin][3][3], the biases b[cout].
+struct VanshConv {
+    n: i64;
+    cin: i64;
+    cout: i64;
+    rows: i64;
+    bands: i64;
+    stride: i64;
+}
+
+# Every use of the weight at `kh`, `kw` between channel x of the input and channel y of the output. Forward (dw 0), y
+# gets the input times `a`. Backward y is the loss's gradient there: the weight's own is added to *dw, and the input's
+# to dx unless that is 0.
+fn _vansh_conv_weight(c: *VanshConv, kh, kw, a: f64, x, y, dw, dx): i64 {
+    var cell = c.n * 8;
+    var down = c.rows / c.stride;
+    var across = c.bands / c.stride;
+    var sum: f64 = 0.0;
+    var r = 0;
+    while (r < down) {
+        var from = r * c.stride + kh - 1;
+        if (from < 0 || from >= c.rows) { r = r + 1; continue; }
+        var b = 0;
+        while (b < across) {
+            var at = b * c.stride + kw - 1;
+            if (at < 0 || at >= c.bands) { b = b + 1; continue; }
+            var i = (from * c.bands + at) * cell;
+            var o = y + (r * across + b) * cell;
+            if (dw == 0) { _vansh_axpy(o, x + i, a, c.n); }
+            else {
+                sum = sum + _vansh_dot(x + i, o, c.n);
+                if (dx != 0) { _vansh_axpy(dx + i, o, a, c.n); }
+            }
+            b = b + 1;
+        }
+        r = r + 1;
+    }
+    if (dw != 0) {
+        var was: f64 = load64(dw);
+        store64(dw, was + sum);
+    }
+    return 0;
+}
+
+# y from x.
+fn vansh_conv_forward(c: *VanshConv, x, w, b, y): i64 {
+    var plane = c.rows * c.bands * c.n * 8;
+    var out = plane / c.stride / c.stride;
+    var i = 0;
+    while (i < c.cout * c.cin * 9) {
+        var o = i / 9 / c.cin;
+        if (i % (c.cin * 9) == 0) { t_fill(y + o * out, out / 8, load64(b + o * 8)); }
+        _vansh_conv_weight(c, i % 9 / 3, i % 3, load64(w + i * 8), x + i / 9 % c.cin * plane, y + o * out, 0, 0);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The loss's gradients from dy, the one at y: added to those of the weights and biases at dw and db, and to x's at dx
+# unless that is 0.
+fn vansh_conv_backward(c: *VanshConv, x, w, dy, dw, db, dx): i64 {
+    var plane = c.rows * c.bands * c.n * 8;
+    var out = plane / c.stride / c.stride;
+    var i = 0;
+    while (i < c.cout * c.cin * 9) {
+        var from = i / 9 % c.cin * plane;
+        var to = 0;
+        if (dx != 0) { to = dx + from; }
+        var o = i / 9 / c.cin;
+        if (i % (c.cin * 9) == 0) {
+            var bias: f64 = load64(db + o * 8);
+            var more: f64 = t_sum(dy + o * out, out / 8);
+            store64(db + o * 8, bias + more);
+        }
+        _vansh_conv_weight(c, i % 9 / 3, i % 3, load64(w + i * 8), x + from, dy + o * out, dw + i * 8, to);
+        i = i + 1;
+    }
+    return 0;
+}

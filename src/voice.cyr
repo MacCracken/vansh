@@ -13,12 +13,18 @@ fn vansh_voice_init(): i64 {
     return 0;
 }
 
-# Speak `text`: a vec of f64 samples at VANSH_VOICE_RATE, or 0 with shabda's error at *why (0 there: no voice loaded).
+# Speak `text` in vansh's voice: a vec of f64 samples at VANSH_VOICE_RATE, or 0 with shabda's error at *why (0 there: no
+# voice loaded).
 fn vansh_say(text, why): i64 {
     store64(why, 0);
     if (vansh_voice_init() < 0) { return 0; }
+    return _vansh_say_as(text, _vansh_person, why);
+}
+
+# The same in svara's voice `person`.
+fn _vansh_say_as(text, person, why): i64 {
     var samples = 0;
-    var err = shabda_speak(_vansh_english, text, _vansh_person, f64_from(VANSH_VOICE_RATE), &samples);
+    var err = shabda_speak(_vansh_english, text, person, f64_from(VANSH_VOICE_RATE), &samples);
     if (shabda_is_err(err) == 1) {
         store64(why, err);
         return 0;

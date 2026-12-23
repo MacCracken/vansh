@@ -1,0 +1,301 @@
+# inputs.cyr — the machine's sound inputs, and what each of them picks up.
+#
+# A sound chip records without an error from a socket with nothing in it, and from a socket whose recording is switched
+# off in the card's mixer: both give silence. So vansh listens to each input for a second and says how loud it was.
+# Recording is turned on only when asked, because somebody may have turned it off on purpose.
+
+enum VanshLevel {
+    VANSH_LEVEL_SKIP   = 12000; # frames let go by first, while a converter settles: 0.25 s
+    VANSH_LEVEL_FRAMES = 48000; # frames measured: 1 s
+    VANSH_MIC_CHANNELS = 32;    # the most channels an input is opened with
+    VANSH_MIC_PERIOD   = 512;   # frames a card hands over at a time: 11 ms
+    VANSH_MIC_BUFFER   = 16384; # and keeps for a program that is busy: 0.34 s
+    VANSH_GAIN         = 60;    # percent an input's gain is raised to when it is turned on at 0
+}
+
+struct VanshInput {
+    card: i64;
+    device: i64;
+    name: i64;                  # what the driver calls it
+    muted: i64;                 # 1 when the mixer has its recording switched off
+    gain: i64;                  # its gain in percent, or -1 when the mixer has none
+    level: f64;                 # how loud the second was, in dB below the loudest there is; -200 for no sound at all
+    peak: f64;                  # and its loudest sample
+    why: i64;                   # vani's error code when it could not be listened to, or 0
+}
+
+fn _vansh_input_alloc(): *VanshInput { return alloc(sizeof(VanshInput)); }
+
+# An input nothing is known about yet, or 0 without memory.
+fn vansh_input_new(card, device, name): *VanshInput {
+    var mic: *VanshInput = _vansh_input_alloc();
+    if (mic == 0) { return 0; }
+    mic.card = card;
+    mic.device = device;
+    mic.name = name;
+    mic.muted = 0;
+    mic.gain = 0 - 1;
+    mic.level = 0.0 - 200.0;
+    mic.peak = 0.0 - 200.0;
+    mic.why = 0;
+    return mic;
+}
+
+# Input i of a vansh_inputs list.
+fn vansh_input_at(inputs, i): *VanshInput { return vec_get(inputs, i); }
+
+# Read the card's recording switch and gain into `mic`, first turning recording on if `unmute` is 1 and it is off. A
+# gain of 0 is raised with it, or the switch would change little. vani names a mixer control without its number, and a
+# card's second recorder has controls of the same name, so only device 0's are looked at.
+fn vansh_input_mixer(mic: *VanshInput, unmute): i64 {
+    if (mic.device != 0) { return 0; }
+    var tag, mixer = vani_mixer_open(mic.card);
+    if (is_ok(tag) == 0) { return 0; }
+    var mute_tag, muted = vani_mixer_get_mute(mixer, "Capture Switch");
+    var gain_tag, gain = vani_mixer_get_volume(mixer, "Capture Volume");
+    if (is_ok(mute_tag) == 1 && muted == 1 && unmute == 1) {
+        if (is_ok(gain_tag) == 1 && gain == 0) {
+            vani_mixer_set_volume(mixer, "Capture Volume", VANSH_GAIN);
+            gain_tag, gain = vani_mixer_get_volume(mixer, "Capture Volume");
+        }
+        vani_mixer_set_mute(mixer, "Capture Switch", 0);
+        mute_tag, muted = vani_mixer_get_mute(mixer, "Capture Switch");
+    }
+    if (is_ok(mute_tag) == 1) { mic.muted = muted; }
+    if (is_ok(gain_tag) == 1) { mic.gain = gain; }
+    vani_mixer_close(mixer);
+    return 0;
+}
+
+# Turn a card's microphone boost, the amplifier right behind the socket, all the way up. Returns how many of its boosts
+# there were to turn: a card has one for each microphone, or none.
+fn vansh_input_boost(card): i64 {
+    var tag, mixer = vani_mixer_open(card);
+    if (is_ok(tag) == 0) { return 0; }
+    # What Linux calls them, by the socket or the built-in microphone they are behind.
+    var names: i64[8];
+    names[0] = "Mic Boost Volume";
+    names[1] = "Rear Mic Boost Volume";
+    names[2] = "Front Mic Boost Volume";
+    names[3] = "Internal Mic Boost Volume";
+    names[4] = "Int Mic Boost Volume";
+    names[5] = "Headset Mic Boost Volume";
+    names[6] = "Headphone Mic Boost Volume";
+    names[7] = "Dock Mic Boost Volume";
+    var turned = 0;
+    var i = 0;
+    while (i < 8) {
+        var set_tag, set = vani_mixer_set_volume(mixer, names[i], 100);
+        if (is_ok(set_tag) == 1) { turned = turned + 1; }
+        i = i + 1;
+    }
+    vani_mixer_close(mixer);
+    return turned;
+}
+
+# Open and set up one input at 48 kHz, in the first of the formats below that it takes. Returns vani's handle, or 0 with
+# vani's error code at *why.
+fn vansh_mic_open(card, device, why): i64 {
+    var tag, d = vani_open_capture(card, device);
+    if (is_ok(tag) == 0) {
+        store64(why, vani_err_code(d));
+        return 0;
+    }
+    # Stereo, then one channel, then as many as it has: a studio interface records all its sockets at once.
+    var i = 0;
+    while (i < VANSH_MIC_CHANNELS * 2) {
+        var channels = i / 2 + 1;
+        if (i < 4) { channels = 2 - i / 2; }
+        # 32 bits first: a quiet microphone can be no louder than the smallest step of 16.
+        var fmt = vani_format_new(VANSH_VOICE_RATE, channels, 32, SND_PCM_FORMAT_S32_LE);
+        if (i % 2 == 1) { fmt = vani_format_new(VANSH_VOICE_RATE, channels, 16, SND_PCM_FORMAT_S16_LE); }
+        # Without a size a card keeps as little as 11 ms, and loses sound whenever vansh thinks for longer.
+        var set_tag, set = vani_configure_buffered(d, fmt, VANSH_MIC_PERIOD, VANSH_MIC_BUFFER);
+        if (is_ok(set_tag) == 0) { set_tag, set = vani_configure(d, fmt); }
+        if (is_ok(set_tag) == 1) {
+            var ready_tag, ready = vani_prepare(d);
+            if (is_ok(ready_tag) == 1) { return d; }
+            store64(why, vani_err_code(ready));
+            vani_close(d);
+            return 0;
+        }
+        store64(why, vani_err_code(set));
+        i = i + 1;
+    }
+    vani_close(d);
+    return 0;
+}
+
+# Bytes in one frame from `d`.
+fn vansh_mic_frame(d): i64 {
+    var fmt = vani_format_get(d);
+    return vani_format_channels(fmt) * vani_format_bit_depth(fmt) / 8;
+}
+
+# Sample number `at` of `pcm`, 16 or 32 bits wide, as a number in [-1, 1).
+fn vansh_mic_sample(pcm, at, bits): f64 {
+    var v = 0;
+    if (bits == 16) {
+        v = load16(pcm + at * 2);
+        if (v >= 32768) { v = v - 65536; }
+        return f64_from(v) / 32768.0;
+    }
+    v = load32(pcm + at * 4);
+    if (v >= 2147483648) { v = v - 4294967296; }
+    return f64_from(v) / 2147483648.0;
+}
+
+# Read exactly `frames` frames from `d` into `pcm`. 0, or vani's error code.
+fn vansh_mic_read(d, pcm, frames): i64 {
+    var done = 0;
+    while (done < frames) {
+        var tag, got = vani_record(d, pcm + done * vansh_mic_frame(d), frames - done);
+        if (is_ok(tag) == 0) { return vani_err_code(got); }
+        if (got <= 0) { return VANI_ERR_READ; }
+        done = done + got;
+    }
+    return 0;
+}
+
+# An amplitude in dB below the loudest there is, and -200 for none.
+fn vansh_decibels(x: f64): f64 {
+    if (x <= 0.0000000001) { return 0.0 - 200.0; }
+    return 20.0 * f64_ln(x) / f64_ln(10.0);
+}
+
+# How loud a stretch of sound from an input is, channel by channel, without the slow wander of its electronics, which
+# can be louder than a quiet room. Two one-pole high-pass filters at 100 Hz take it out.
+struct VanshLoudness {
+    channels: i64;
+    bits: i64;
+    last: i64;                  # f64[4 * channels]: each filter's last input and output
+    square: i64;                # f64[channels]: sum of squares since the last reset
+    peak: i64;                  # f64[channels]: largest magnitude
+    frames: i64;
+    begun: i64;                 # 1 once the filters have started
+}
+
+fn _vansh_loudness_alloc(): *VanshLoudness { return alloc(sizeof(VanshLoudness)); }
+
+# Forget what was measured. The filters keep going.
+fn vansh_loudness_reset(m: *VanshLoudness): i64 {
+    memset(m.square, 0, m.channels * 8);
+    memset(m.peak, 0, m.channels * 8);
+    m.frames = 0;
+    return 0;
+}
+
+# A measurement of sound with that many channels of 16 or 32 bits, or 0 without memory.
+fn vansh_loudness_new(channels, bits): *VanshLoudness {
+    var m: *VanshLoudness = _vansh_loudness_alloc();
+    if (m == 0) { return 0; }
+    m.channels = channels;
+    m.bits = bits;
+    m.last = alloc(m.channels * 32);
+    m.square = alloc(m.channels * 8);
+    m.peak = alloc(m.channels * 8);
+    if (m.last == 0 || m.square == 0 || m.peak == 0) { return 0; }
+    memset(m.last, 0, m.channels * 32);
+    m.begun = 0;
+    vansh_loudness_reset(m);
+    return m;
+}
+
+# Add `frames` frames of `pcm` to the measurement.
+fn vansh_loudness_add(m: *VanshLoudness, pcm, frames): i64 {
+    var i = 0;
+    if (m.begun == 0 && frames > 0) {
+        # An empty socket can sit at a constant value. Filters that start from there do not take it for a sound.
+        while (i < m.channels) {
+            var start: f64 = vansh_mic_sample(pcm, i, m.bits);
+            store64(m.last + i * 32, start);
+            i = i + 1;
+        }
+        m.begun = 1;
+        i = 0;
+    }
+    while (i < frames * m.channels) {
+        var c = i % m.channels;
+        var x: f64 = vansh_mic_sample(pcm, i, m.bits);
+        x = _vansh_high_pass(m.last + c * 32, x);
+        x = _vansh_high_pass(m.last + c * 32 + 16, x);
+        var q: f64 = load64(m.square + c * 8);
+        var top: f64 = load64(m.peak + c * 8);
+        store64(m.square + c * 8, q + x * x);
+        if (x < 0.0) { x = 0.0 - x; }
+        if (x > top) { store64(m.peak + c * 8, x); }
+        i = i + 1;
+    }
+    m.frames = m.frames + frames;
+    return 0;
+}
+
+# Which channel was the loudest.
+fn vansh_loudness_channel(m: *VanshLoudness): i64 {
+    var best = 0;
+    var c = 1;
+    while (c < m.channels) {
+        var top: f64 = load64(m.square + best * 8);
+        var one: f64 = load64(m.square + c * 8);
+        if (one > top) { best = c; }
+        c = c + 1;
+    }
+    return best;
+}
+
+# The loudest channel's level in dB, and its peak at *peak.
+fn vansh_loudness_level(m: *VanshLoudness, peak): f64 {
+    var best: f64 = 0.0;
+    var top: f64 = 0.0;
+    var c = 0;
+    while (c < m.channels) {
+        var q: f64 = load64(m.square + c * 8);
+        var p: f64 = load64(m.peak + c * 8);
+        if (q > best) { best = q; }
+        if (p > top) { top = p; }
+        c = c + 1;
+    }
+    store64(peak, vansh_decibels(top));
+    if (m.frames == 0) { return vansh_decibels(0.0); }
+    return vansh_decibels(f64_sqrt(best / f64_from(m.frames)));
+}
+
+# Listen to `mic` for a second and note how loud its loudest channel was.
+fn vansh_input_listen(mic: *VanshInput): i64 {
+    var why = 0;
+    var d = vansh_mic_open(mic.card, mic.device, &why);
+    if (d == 0) { mic.why = why; return 0; }
+    var pcm = alloc(VANSH_LEVEL_FRAMES * vansh_mic_frame(d));
+    var fmt = vani_format_get(d);
+    var m: *VanshLoudness = vansh_loudness_new(vani_format_channels(fmt), vani_format_bit_depth(fmt));
+    var code = if (pcm == 0 || m == 0) { VANI_ERR_READ } else { vansh_mic_read(d, pcm, VANSH_LEVEL_SKIP) };
+    if (code == 0) {
+        vansh_loudness_add(m, pcm, VANSH_LEVEL_SKIP);
+        vansh_loudness_reset(m);
+        code = vansh_mic_read(d, pcm, VANSH_LEVEL_FRAMES);
+    }
+    vani_close(d);
+    mic.why = code;
+    if (code != 0) { return 0; }
+    vansh_loudness_add(m, pcm, VANSH_LEVEL_FRAMES);
+    var peak = 0;
+    mic.level = vansh_loudness_level(m, &peak);
+    mic.peak = peak;
+    return 0;
+}
+
+# Every input of the machine, in order of card and device: a vec of *VanshInput, not listened to yet.
+fn vansh_inputs(): i64 {
+    var found = _vansh_devices(YUKTI_AUDIO_CAPTURE);
+    var inputs = vec_new();
+    var i = 0;
+    while (i < vec_len(found)) {
+        var d = vec_get(found, i);
+        var name = str_cstr(yukti_audio_name(d));
+        if (load8(name) == 0) { name = "(no name)"; }
+        var mic: *VanshInput = vansh_input_new(yukti_audio_card(d), yukti_audio_device(d), name);
+        if (mic != 0) { vec_push(inputs, mic); }
+        i = i + 1;
+    }
+    return inputs;
+}
