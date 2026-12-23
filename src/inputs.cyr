@@ -17,6 +17,7 @@ struct VanshInput {
     card: i64;
     device: i64;
     name: i64;                  # what the driver calls it
+    id: i64;                    # yukti's name (a Str) for this very device, whatever its card number, or 0 for none
     muted: i64;                 # 1 when the mixer has its recording switched off
     gain: i64;                  # its gain in percent, or -1 when the mixer has none
     level: f64;                 # how loud the second was, in dB below the loudest there is; -200 for no sound at all
@@ -33,6 +34,7 @@ fn vansh_input_new(card, device, name): *VanshInput {
     mic.card = card;
     mic.device = device;
     mic.name = name;
+    mic.id = 0;
     mic.muted = 0;
     mic.gain = 0 - 1;
     mic.level = 0.0 - 200.0;
@@ -44,6 +46,50 @@ fn vansh_input_new(card, device, name): *VanshInput {
 # Input i of a vansh_inputs list.
 fn vansh_input_at(inputs, i): *VanshInput { return vec_get(inputs, i); }
 
+# How long the part of a control's name before "Capture Switch" or "Capture Volume" is, or -1 when it is not such a
+# control.
+fn _vansh_before_capture(name): i64 {
+    var before = strlen(name) - 14;                  # both are 14 letters
+    if (before < 0) { return 0 - 1; }
+    if (before > 0 && load8(name + before - 1) != 32) { return 0 - 1; }
+    if (streq(name + before, "Capture Switch") == 1 || streq(name + before, "Capture Volume") == 1) { return before; }
+    return 0 - 1;
+}
+
+# Put what the card writes before "Capture Switch" and "Capture Volume" at `prefix` (48 bytes): nothing on a sound chip,
+# "Mic " on most USB microphones, or another part's name. A card with several of those does not say which one is
+# recorded, and is treated as if it had none. Only controls that vani's calls can reach by name are looked at.
+fn _vansh_recorder(mixer, prefix): i64 {
+    store8(prefix, 0);
+    var tag, list = vani_mixer_list_elements(mixer);
+    if (is_ok(tag) == 0) { return 0; }
+    var found = 0;                                   # 1 when `prefix` is one, 2 when the card has several
+    var i = 0;
+    while (i < vani_mixer_list_count(list)) {
+        var id = vani_mixer_list_id_at(list, i);
+        var name: u8[48];
+        vani_mixer_list_name(list, i, &name);
+        var before = _vansh_before_capture(&name);
+        i = i + 1;
+        if (before < 0 || load32(id + CTL_ELEM_ID_IFACE) != SNDRV_CTL_ELEM_IFACE_MIXER) { continue; }
+        if (load32(id + CTL_ELEM_ID_DEVICE) != 0 || load32(id + CTL_ELEM_ID_SUBDEVICE) != 0) { continue; }
+        if (load32(id + CTL_ELEM_ID_INDEX) != 0) { continue; }
+        store8(&name + before, 0);
+        if (found == 0) { found = 1; memcpy(prefix, &name, before + 1); }
+        elif (streq(&name, prefix) == 0) { found = 2; }
+    }
+    if (found == 2) { store8(prefix, 0); }           # the plain names, which are there or not
+    return 0;
+}
+
+# Put `prefix` and then `what` at `name` (64 bytes).
+fn _vansh_control(name, prefix, what): i64 {
+    var before = strlen(prefix);
+    memcpy(name, prefix, before);
+    memcpy(name + before, what, strlen(what) + 1);
+    return 0;
+}
+
 # Read the card's recording switch and gain into `mic`, first turning recording on if `unmute` is 1 and it is off. A
 # gain of 0 is raised with it, or the switch would change little. vani names a mixer control without its number, and a
 # card's second recorder has controls of the same name, so only device 0's are looked at.
@@ -51,15 +97,21 @@ fn vansh_input_mixer(mic: *VanshInput, unmute): i64 {
     if (mic.device != 0) { return 0; }
     var tag, mixer = vani_mixer_open(mic.card);
     if (is_ok(tag) == 0) { return 0; }
-    var mute_tag, muted = vani_mixer_get_mute(mixer, "Capture Switch");
-    var gain_tag, gain = vani_mixer_get_volume(mixer, "Capture Volume");
+    var prefix: u8[48];
+    var switch_name: u8[64];
+    var gain_name: u8[64];
+    _vansh_recorder(mixer, &prefix);
+    _vansh_control(&switch_name, &prefix, "Capture Switch");
+    _vansh_control(&gain_name, &prefix, "Capture Volume");
+    var mute_tag, muted = vani_mixer_get_mute(mixer, &switch_name);
+    var gain_tag, gain = vani_mixer_get_volume(mixer, &gain_name);
     if (is_ok(mute_tag) == 1 && muted == 1 && unmute == 1) {
         if (is_ok(gain_tag) == 1 && gain == 0) {
-            vani_mixer_set_volume(mixer, "Capture Volume", VANSH_GAIN);
-            gain_tag, gain = vani_mixer_get_volume(mixer, "Capture Volume");
+            vani_mixer_set_volume(mixer, &gain_name, VANSH_GAIN);
+            gain_tag, gain = vani_mixer_get_volume(mixer, &gain_name);
         }
-        vani_mixer_set_mute(mixer, "Capture Switch", 0);
-        mute_tag, muted = vani_mixer_get_mute(mixer, "Capture Switch");
+        vani_mixer_set_mute(mixer, &switch_name, 0);
+        mute_tag, muted = vani_mixer_get_mute(mixer, &switch_name);
     }
     if (is_ok(mute_tag) == 1) { mic.muted = muted; }
     if (is_ok(gain_tag) == 1) { mic.gain = gain; }
@@ -294,8 +346,55 @@ fn vansh_inputs(): i64 {
         var name = str_cstr(yukti_audio_name(d));
         if (load8(name) == 0) { name = "(no name)"; }
         var mic: *VanshInput = vansh_input_new(yukti_audio_card(d), yukti_audio_device(d), name);
-        if (mic != 0) { vec_push(inputs, mic); }
+        if (mic != 0) { mic.id = yukti_audio_hw_id(d); vec_push(inputs, mic); }
         i = i + 1;
     }
+    _vansh_twins(inputs);
     return inputs;
+}
+
+# Two microphones of one model can have the same serial number, and then the same name. Neither can be told from the
+# other, so they have none: vansh must not go on listening to the wrong one.
+fn _vansh_twins(inputs): i64 {
+    var i = 0;
+    while (i < vec_len(inputs)) {
+        var mic: *VanshInput = vansh_input_at(inputs, i);
+        var id = mic.id;
+        var twins = 0;
+        var k = i + 1;
+        while (k < vec_len(inputs) && id != 0) {
+            var other: *VanshInput = vansh_input_at(inputs, k);
+            if (other.id != 0 && str_eq(other.id, id) == 1) { other.id = 0; twins = 1; }
+            k = k + 1;
+        }
+        if (twins == 1) { mic.id = 0; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+var _vansh_looking = 0;         # the memory vansh_input_find looks with, used again each time
+
+# Look for `mic`, which may have been unplugged. Returns 1 when it is there, with the card and device it has now: Linux
+# can give it another number when it comes back. Returns 0 when it is not. A program can go on looking for days, so
+# whatever memory a look takes is given back.
+fn vansh_input_find(mic: *VanshInput): i64 {
+    if (mic.id == 0) { return 0; }
+    if (_vansh_looking == 0) { _vansh_looking = arena_allocator_growable(65536); }
+    var scoped = alloc_push(_vansh_looking);
+    var found = _vansh_devices(YUKTI_AUDIO_CAPTURE);
+    var there = 0;
+    var i = 0;
+    while (i < vec_len(found) && there == 0) {
+        var d = vec_get(found, i);
+        var id = yukti_audio_hw_id(d);
+        if (id != 0 && str_eq(id, mic.id) == 1) {
+            mic.card = yukti_audio_card(d);
+            mic.device = yukti_audio_device(d);
+            there = 1;
+        }
+        i = i + 1;
+    }
+    if (scoped == 0) { alloc_pop(); reset_via(_vansh_looking); }
+    return there;
 }

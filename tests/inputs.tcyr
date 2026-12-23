@@ -36,6 +36,8 @@ var ready = 1;                  # 0: the device cannot be prepared
 var sized = 1;                  # 0: the card takes no other buffer than its own
 var buffer = 0;                 # the buffer it was given, or 0 for its own
 var pop = 0;                    # 1: one very loud sample in the first channel, a quarter of a second into the second
+var before = "";                # what the card writes before "Capture Switch" and "Capture Volume"
+var controls = 0;               # its list of controls, or 0 for one that cannot be read
 var mixers = 0;
 var writes = 0;                 # changes made to the mixer
 
@@ -93,26 +95,76 @@ fn vani_record(d, buf, frames): i64 {
     heard = heard + frames;
     return vani_ok(frames);
 }
+# 1 when `name` is the card's own name for `what`.
+fn _is(name, what): i64 {
+    var n = strlen(before);
+    if (strlen(name) != n + strlen(what)) { return 0; }
+    return _vansh_starts(name, before) == 1 && streq(name + n, what) == 1;
+}
+
+# An empty list of controls, laid out as vani's, and one more control on it.
+fn _controls(): i64 {
+    controls = alloc(VANI_LIST_SIZE);
+    store64(controls + VANI_LIST_COUNT, 0);
+    store64(controls + VANI_LIST_PIDS, alloc(16 * CTL_ELEM_ID_SIZE));
+    return 0;
+}
+fn _control(name, iface, device, index): i64 { return _control_of(name, iface, device, 0, index); }
+fn _control_of(name, iface, device, subdevice, index): i64 {
+    var at = load64(controls + VANI_LIST_COUNT);
+    var id = load64(controls + VANI_LIST_PIDS) + at * CTL_ELEM_ID_SIZE;
+    memset(id, 0, CTL_ELEM_ID_SIZE);
+    store32(id + CTL_ELEM_ID_IFACE, iface);
+    store32(id + CTL_ELEM_ID_DEVICE, device);
+    store32(id + CTL_ELEM_ID_SUBDEVICE, subdevice);
+    store32(id + CTL_ELEM_ID_INDEX, index);
+    memcpy(id + CTL_ELEM_ID_NAME_OFF, name, strlen(name));
+    store64(controls + VANI_LIST_COUNT, at + 1);
+    return 0;
+}
+fn vani_mixer_list_elements(m): i64 {
+    if (controls == 0) { return vani_err_result(VANI_ERR_MIXER_ELEM); }
+    return vani_ok(controls);
+}
+
+# The machine's inputs, as yukti lists them: `plugged` of them, the last being the one with this id, on this card.
+var plugged = 0;
+var plugged_id = "";
+var plugged_card = 0;
+fn yukti_audio_devices_for_direction(direction): i64 {
+    var found = vec_new();
+    var i = 0;
+    while (i < plugged) {
+        var id = str_builder_new();
+        if (i == plugged - 1) { str_builder_add_cstr(id, plugged_id); }
+        else { str_builder_add_cstr(id, "pci:"); str_builder_add_int(id, i); }
+        var card = if (i == plugged - 1) { plugged_card } else { i };
+        vec_push(found, _audio_info_new(card, 0, 0, direction, str_from("Pretend"), 0, str_builder_build(id), 0, 0));
+        i = i + 1;
+    }
+    return found;
+}
+
 fn vani_mixer_open(card): i64 { mixers = mixers + 1; return vani_ok(1); }
 fn vani_mixer_close(m): i64 { mixers = mixers - 1; return 0; }
 fn vani_mixer_get_mute(m, name): i64 {
-    if (switch_is == 0 || streq(name, "Capture Switch") == 0) { return vani_err_result(VANI_ERR_MIXER_ELEM); }
+    if (switch_is == 0 || _is(name, "Capture Switch") == 0) { return vani_err_result(VANI_ERR_MIXER_ELEM); }
     return vani_ok(switch_is - 1);
 }
 fn vani_mixer_set_mute(m, name, muted): i64 {
-    assert_streq(name, "Capture Switch", "only the recording switch is turned");
+    assert_eq(_is(name, "Capture Switch"), 1, "only the recording switch is turned");
     writes = writes + 1;
     if (stuck == 0) { switch_is = 1 + muted; }
     return vani_ok(0);
 }
 fn vani_mixer_get_volume(m, name): i64 {
-    if (gain_is < 0 || streq(name, "Capture Volume") == 0) { return vani_err_result(VANI_ERR_MIXER_ELEM); }
+    if (gain_is < 0 || _is(name, "Capture Volume") == 0) { return vani_err_result(VANI_ERR_MIXER_ELEM); }
     return vani_ok(gain_is);
 }
 fn vani_mixer_set_volume(m, name, percent): i64 {
     writes = writes + 1;
     if (streq(name, boost_name) == 1) { boost_is = percent; return vani_ok(0); }
-    if (streq(name, "Capture Volume") == 0) { return vani_err_result(VANI_ERR_MIXER_ELEM); }
+    if (_is(name, "Capture Volume") == 0) { return vani_err_result(VANI_ERR_MIXER_ELEM); }
     gain_is = percent;
     return vani_ok(0);
 }
@@ -292,12 +344,133 @@ fn test_mixer(): i64 {
     return 0;
 }
 
+# The gain vansh shows of a card with a switch and a gain of 40 %, or -1 when it did not find them.
+fn _found(): i64 {
+    var mic: *VanshInput = _mix(0, 2, 40, 0);
+    assert_eq(mic.muted, mic.gain == 40, "the switch and the gain are found together");
+    return mic.gain;
+}
+
+fn test_names(): i64 {
+    test_group("what a card calls its switch and gain");
+    # The CMTECK USB microphone's own list, 2026-12-22.
+    _controls();
+    _control("Capture Channel Map", 3, 0, 0);
+    _control("Mic Capture Switch", 2, 0, 0);
+    _control("Mic Capture Volume", 2, 0, 0);
+    before = "Mic ";
+    assert_eq(_found(), 40, "a USB microphone's are found");
+    var mic: *VanshInput = _mix(0, 2, 0, 1);
+    assert_eq(mic.muted, 0, "and its recording is turned on");
+    assert_eq(mic.gain, VANSH_GAIN, "with its gain");
+    # A sound chip's, with a second recorder's.
+    _controls();
+    _control("Mic Capture Volume", 2, 0, 0);
+    _control("Capture Volume", 2, 0, 0);
+    _control("Capture Switch", 2, 0, 0);
+    _control("Capture Volume", 2, 0, 1);
+    before = "";
+    assert_eq(_found(), 40, "a plain name comes before any other");
+    _controls();
+    _control("Line Capture Volume", 2, 0, 0);
+    _control("Mic Capture Volume", 2, 0, 0);
+    _control("Mic Capture Switch", 2, 0, 0);
+    _control("Line Capture Switch", 2, 0, 0);
+    before = "Mic ";
+    assert_eq(_found(), 0 - 1, "a card with two sockets does not say which is recorded");
+    before = "Line ";
+    assert_eq(_found(), 0 - 1, "whichever of them it is");
+    _controls();
+    _control("Mic Capture Switch", 2, 0, 0);
+    before = "Mic ";
+    mic = _mix(0, 2, 0 - 1, 0);
+    assert_eq(mic.muted, 1, "a card can have a switch and no gain");
+    _controls();
+    _control("Mic Capture Volume", 2, 0, 0);
+    mic = _mix(0, 0, 40, 0);
+    assert_eq(mic.gain, 40, "or a gain and no switch");
+    _controls();
+    _control("Desk 2 Capture Switch", 2, 0, 0);
+    _control("Desk 2 Capture Volume", 2, 0, 0);
+    _control("Desk 2 Playback Volume", 2, 0, 0);
+    before = "Desk 2 ";
+    assert_eq(_found(), 40, "any other name is used when it is the only one");
+    _control("Line Capture Volume", 2, 0, 0);
+    _control("Desk 2 Capture Volume", 2, 0, 0);
+    assert_eq(_found(), 0 - 1, "and not when there are two");
+    # Names that are not a recorder's, or that vani would not reach.
+    _controls();
+    _control("NoCapture Switch", 2, 0, 0);
+    before = "No";
+    assert_eq(_found(), 0 - 1, "a word that ends the same way is not it");
+    _controls();
+    _control("Mic Capture Switch", 3, 0, 0);
+    _control("Mic Capture Switch", 2, 1, 0);
+    _control("Mic Capture Switch", 2, 0, 1);
+    _control_of("Mic Capture Switch", 2, 0, 1, 0);
+    before = "Mic ";
+    assert_eq(_found(), 0 - 1, "nor is one of another kind, device or number");
+    _controls();
+    _control("Switch", 2, 0, 0);
+    _control("", 2, 0, 0);
+    _control("Microphone with a long name Capture Volume", 2, 0, 0);
+    _control("Microphone with a long name Capture Switch", 2, 0, 0);
+    before = "Microphone with a long name ";
+    assert_eq(_found(), 40, "short names are passed over, and long ones fit");
+    before = "";
+    controls = 0;
+    assert_eq(_found(), 40, "a card whose list cannot be read is asked for the plain names");
+    return 0;
+}
+
+fn test_find(): i64 {
+    test_group("a microphone that comes back");
+    plugged = 3;
+    plugged_id = "usb:8087:1024:dev0:c:sn=1";
+    plugged_card = 3;
+    var inputs = vansh_inputs();
+    assert_eq(vec_len(inputs), 3, "three inputs");
+    var mic: *VanshInput = vansh_input_at(inputs, 2);
+    assert_eq(mic.card, 3, "the microphone among them");
+    assert_eq(vansh_input_find(mic), 1, "it is found while it is plugged in");
+    plugged = 2;
+    plugged_id = "pci:1";
+    assert_eq(vansh_input_find(mic), 0, "and not when it is gone");
+    assert_eq(mic.card, 3, "which changes nothing");
+    plugged = 3;
+    plugged_id = "usb:8087:1024:dev0:c:sn=2";
+    assert_eq(vansh_input_find(mic), 0, "another like it is not it");
+    plugged_id = "usb:8087:1024:dev0:c:sn=1";
+    plugged_card = 7;
+    assert_eq(vansh_input_find(mic), 1, "it is found again");
+    assert_eq(mic.card, 7, "with the number it has now");
+    var used = alloc_used();
+    var i = 0;
+    while (i < 1000) { vansh_input_find(mic); i = i + 1; }
+    assert_eq(alloc_used(), used, "and a thousand looks take no memory");
+    assert_eq(str_eq(mic.id, str_from("usb:8087:1024:dev0:c:sn=1")), 1, "nor does its name get lost");
+    plugged = 3;
+    plugged_id = "pci:0";
+    inputs = vansh_inputs();
+    mic = vansh_input_at(inputs, 2);
+    assert_eq(mic.id, 0, "two of one name have none");
+    mic = vansh_input_at(inputs, 0);
+    assert_eq(mic.id, 0, "neither of them");
+    mic = vansh_input_at(inputs, 1);
+    assert(mic.id != 0, "and the one between them keeps its own");
+    mic = vansh_input_new(1, 0, "Pretend");
+    assert_eq(vansh_input_find(mic), 0, "one without a name of its own is not looked for");
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     test_levels();
     test_samples();
     test_troubles();
     test_mixer();
+    test_names();
+    test_find();
     var failures = assert_summary();
     if (failures > 100) { failures = 100; }
     return failures;

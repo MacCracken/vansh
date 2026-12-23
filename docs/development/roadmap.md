@@ -20,56 +20,44 @@ are rough.
 
 ### 1. USB microphones
 
-A USB microphone is a sound card of its own. Four things in vansh do not fit one yet:
+A USB microphone is a sound card of its own. The first one tried is a CMTECK (2026-12-22): one channel, 16 bits, 48 kHz
+and nothing else, which vansh already took. Its switch and gain are found by their USB names, and an unplugged
+microphone is waited for. Both are written and tested on pretend cards; no real plug has been pulled yet.
 
-- **Formats and rates.** `vansh_mic_open` (`src/inputs.cyr`) tries 48 kHz with 32 or 16 bits, and nothing else. The
-  kernel offers a USB microphone exactly as the device describes itself. Many have one fixed rate, and samples of three
-  bytes become the format `S24_3LE`, which vani cannot set. A microphone that offers 48 kHz with 16 bits should work
-  with today's code.
-- **Names of the mute switch and the gain.** `vansh_input_mixer` asks for "Capture Switch" and "Capture Volume". A USB
-  card puts its own name for the part first: "Mic Capture Switch". So vansh reports neither for such a card, and
-  `--unmute` cannot turn it on.
-- **Unplugging.** `_vansh_converse` (`src/cli.cyr`) ends the program when the microphone goes away.
-- **Choosing.** No option names a microphone. `_vansh_loudest` takes the loudest input that is not muted, so a noisier
-  input can win.
+**The maintainer's check.** Build vansh (above), and run it from a desktop session at the machine: another login may not
+open the sound devices.
 
-**The first session with the microphone.** Build vansh first (above), and run it from a desktop session at the machine:
-another login may not open the sound devices. Do the steps in order and write down what each one printed. When one
-fails, look it up in the table below: it says which piece of work that asks for.
-
-1. Plug it in. Read `/proc/asound/cards`, then `/proc/asound/card*/stream0`. This records nothing, so an agent may do
-   it. The part under "Capture:" lists every format, rate and channel count the device offers. Keep that text: the first
-   tests are made from it.
-2. The maintainer runs `build/vansh --inputs`. There should be one more line, with a level and a peak. "another program
-   is using it" and "this login may not use it" mean what they say. Any other error in place of the level means that
-   `vansh_mic_open` found nothing it could use.
-3. If the level is very low, look for a mute button on the microphone. A missing "muted" or "gain" proves nothing here,
-   because of the names above.
-4. `build/vansh --meter`. Check that it says it listens to the USB microphone, then tap it and speak. If another input
-   won, take that one's plug out and run it again. While it runs, `/proc/asound/card*/pcm*c/sub0/hw_params` shows the
-   format and rate in use.
-5. `build/vansh --listen`. It trains for about 8 s. Then stay quiet until it prints "Listening on" and the microphone's
+1. `build/vansh --inputs`. The microphone's line ("USB Audio") should have a level, a peak and a gain. The CMTECK's gain
+   was at 100 %.
+2. `build/vansh --meter`. Check that it says it listens to the USB microphone, then tap it and speak. If another input
+   won, take that one's plug out and run it again.
+3. `build/vansh --listen`. It trains for about 8 s. Then stay quiet until it prints "Listening on" and the microphone's
    name. Whistle up, whistle down, and whistle a low note and then a high one, with a pause after each.
-6. In the same run, hum a steady low note a few times. Is it noticed, and is it called a hum? This is the first hum
+4. In the same run, hum a steady low note a few times. Is it noticed, and is it called a hum? This is the first hum
    through a microphone that may pass one on (see "Hums close to the hiss").
-7. Pull the plug while it listens. Today vansh stops with an error: note the message. Put the plug back into the same
-   port.
-8. Write the result in `state.md`: the format and rate used, what was noticed, what was named, and what was not.
+5. Pull the plug while it listens. It should say so and wait. Put it back into the same socket: it should say
+   "Listening on" again within a few seconds, and answer a whistle. Do it once more while it speaks.
+6. Write the result in `state.md`: what was noticed, what was named, and what was not.
 
 | What happened | What it asks for |
 |---|---|
-| Step 2 shows an error, and step 1 lists no 48 kHz | "Ask the card what it takes" and "Accept other rates" |
-| Step 2 shows an error, and step 1 lists only `S24_3LE` | "Ask the card what it takes", and vani's part (see "Needs") |
-| Step 3 or 4 shows silence, and there is no button | "Find the switch by the end of its name" |
-| Step 4 listens to another input every time | An option that names the input, as `--card` does for the output |
-| Step 4 shows the whistles, step 5 misses them or names them wrong | "A repeatable test of the ear", not USB work |
-| Step 6: no hum is noticed | "Hums close to the hiss" |
-| Step 7 ends the program | "Survive unplugging", whatever else happened |
+| Step 2 listens to another input every time | An option that names the input, as `--card` does for the output |
+| Step 2 shows the whistles, step 3 misses them or names them wrong | "A repeatable test of the ear", not USB work |
+| Step 4: no hum is noticed | "Hums close to the hiss" |
+| Step 5 ends the program | Look at `_vansh_live` in `src/cli.cyr`. Every error of a microphone that was open ("disconnected", "prepare failed", "overrun", "read failed") should lead to a look for it |
+| The next microphone: step 1 shows "hw params failed", and `stream0` lists no 48 kHz | "Accept other rates", then "Ask the card what it takes" |
+| The same, and `stream0` lists only `S24_3LE` | "Ask the card what it takes", and vani's part of it |
+| Any microphone: a very low level at a high gain | A mute button on the microphone itself, before anything else |
 
-If everything but step 7 works, the other three pieces are for the next microphone. "Survive unplugging" and then the
-test of the ear come before them.
+If all of it works, go on with the test of the ear below. What is left here is for the next microphone.
 
-**The work.** Four pieces that can land one at a time. None needs the microphone until its last check.
+**What waiting does not cover.** Two microphones that report the same serial number cannot be told apart, so vansh does
+not wait for either: it ends, as it did before. It also ends when a speaker on another card than the microphone's is
+unplugged.
+
+**What is left.** Two pieces for microphones that do not offer 48 kHz with 16 or 32 bits. `vansh_mic_open`
+(`src/inputs.cyr`) tries nothing else, and the kernel offers a USB microphone exactly as the device describes itself.
+`/proc/asound/card*/stream0` lists the formats and rates under "Capture:"; reading it records nothing.
 
 1. **Ask the card what it takes.** Call `vani_format_negotiate` with 48 kHz, 32 bits, 2 channels in place of the fixed
    list, and open with what it answers. `vansh_mic_frame` must then ask vani for the bytes in a frame
@@ -82,29 +70,22 @@ test of the ear come before them.
    `src/tape.cyr` and `src/practice.cyr`), the number of filter taps (4 ms now), the 100 Hz high-pass factor in
    `_vansh_high_pass`, `VANSH_PIECE` and `VANSH_LISTEN_ROOM` (`src/listen.cyr`), `VANSH_LEVEL_SKIP` and
    `VANSH_LEVEL_FRAMES` (`src/inputs.cyr`), and the period and buffer that `vansh_mic_open` asks for.
-3. **Find the switch by the end of its name.** Look through the card's own list of controls for a name that ends in
-   "Capture Switch" or "Capture Volume", and set that one.
-4. **Survive unplugging.** On `VANI_ERR_DISCONNECTED`, close the device, say so, and look once a second for an input
-   with the same `yukti_audio_hw_id`. (For a microphone without a serial number that name holds the port, so it has to
-   go back into the same one.) When it is back, open it and learn the room afresh. The kernel answers "no such device"
-   on the old handle for good, so it has to be a new one. yukti also has a listener for plug events (`UdevMonitor`), but
-   looking once a second is enough here.
 
-**First step in the code:** "Accept other rates", because it needs no hardware and no other project. Give
-`vansh_down_new` the rate, and test tones at 16, 32, 44.1, 48 and 96 kHz in `tests/gate.tcyr`, beside `test_down`:
-within 0.5 dB from 500 Hz to 3.2 kHz, and tones above 4.2 kHz at least 50 dB down. (Today, at 48 kHz, the high-pass
-takes 0.3 dB at 500 Hz and 1.9 dB at 200 Hz, and the low-pass 0.3 dB at 3.2 kHz, 1.9 dB at 3.4 kHz and 55 dB at
-4.2 kHz.) If the session shows a different fault, start with the piece it asks for.
+**First step in the code**, unless a microphone asks for the other: "Accept other rates", because it needs no hardware
+and no other project. Give `vansh_down_new` the rate, and test tones at 16, 32, 44.1, 48 and 96 kHz in
+`tests/gate.tcyr`, beside `test_down`: within 0.5 dB from 500 Hz to 3.2 kHz, and tones above 4.2 kHz at least 50 dB
+down. (Today, at 48 kHz, the high-pass takes 0.3 dB at 500 Hz and 1.9 dB at 200 Hz, and the low-pass 0.3 dB at 3.2 kHz,
+1.9 dB at 3.4 kHz and 55 dB at 4.2 kHz.)
 
-**Done when** the suites pass on pretend cards for each rate, format and name; a pretend card that goes away and comes
-back is listened to again; and the maintainer has held one exchange through the real microphone. Until that run USB
-microphones stay under "Not verified" in `state.md`.
+**Done when** the suites pass on pretend cards for each rate and format, and the maintainer has held one exchange
+through the real microphone, with the plug pulled once. Until that run USB microphones stay under "Not verified" in
+`state.md`.
 
-**Needs from vani:** three-byte samples, and setting a listed control by its number. Both are on vani's roadmap. vani
-reaches vansh only as part of the Cyrius standard library: `cyrius.cyml` cannot pin its own (a `[deps.vani]` tag beside
-the bundled copy is ignored). So both arrive with a cyrius release that bundles the new vani, and the pin here has to
-move to it. The rest does not wait. Rates, the frame size, `S24_LE` and the plug need nothing new, and a control found
-in the card's list can be set by its full name today, if it is the first of that name.
+**Needs from vani:** three-byte samples (`S24_3LE`), which many USB microphones have, and setting a listed control by
+its number, for a card whose second recorder has a switch of the same name. Both are on vani's roadmap. vani reaches
+vansh only as part of the Cyrius standard library: `cyrius.cyml` cannot pin its own (a `[deps.vani]` tag beside the
+bundled copy is ignored). So both arrive with a cyrius release that bundles the new vani, and the pin here has to move
+to it. Rates, the frame size and `S24_LE` need nothing new.
 
 Sources: the kernel's [USB formats](https://raw.githubusercontent.com/torvalds/linux/master/sound/usb/format.c), [USB
 control names](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/sound/usb/mixer.c) and [what
@@ -268,7 +249,3 @@ sound.
 - `docs/development/state.md`, "Known upstream": add that svara's crossfades make replies play in less than half their
   planned time. That is a larger fault than "heard".
 - `CHANGELOG.md`, [0.2.0], says `--hear` takes WAV files of 16, 24 or 32 bits. `vansh_recording_read` takes 16 and 32.
-- vansh's binary holds shabdakosh's word list, which comes from the CMU Pronouncing Dictionary. Its licence asks a
-  binary's documentation to carry the copyright notice, the conditions and the disclaimer, and no file here does. Copy
-  the text from [its licence](https://raw.githubusercontent.com/cmusphinx/cmudict/master/LICENSE) and name it in the
-  README's "License".

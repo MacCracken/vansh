@@ -13,7 +13,7 @@ struct VanshSource {
     mic: i64;                   # vani's handle, or 0 for a recording
     pcm: i64;                   # the recording's samples, or space for a piece from the microphone
     frames: i64;                # frames in the recording
-    at: i64;                    # frames of it already taken
+    at: i64;                    # frames of it already taken, or all that the microphone gave since it was opened
     channels: i64;
     bits: i64;
     channel: i64;               # the one listened to: the loudest, since an unused socket is silent
@@ -55,6 +55,7 @@ fn _vansh_source_piece(s: *VanshSource): i64 {
     if (s.mic != 0) {
         s.why = vansh_mic_read(s.mic, pcm, VANSH_PIECE);
         if (s.why != 0) { return VANSH_LISTEN_ERROR; }
+        s.at = s.at + VANSH_PIECE;
     } else {
         if (s.at + VANSH_PIECE > s.frames) { return VANSH_LISTEN_END; }
         pcm = pcm + s.at * s.channels * s.bits / 8;
@@ -198,16 +199,27 @@ fn vansh_listen_at(s: *VanshSource): f64 {
 }
 
 # Listen to the microphone `d`, which vansh_mic_open opened. Once it has settled, 0.6 s of it tell which channel it is
-# on and how loud the room is, so a sound can be noticed as soon as this returns. 0 with vani's error code at *why.
-fn vansh_source_mic(d, why): *VanshSource {
+# on and how loud the room is, so a sound can be noticed as soon as this returns. `old` is what this returned for a
+# microphone that has stopped, or 0: its memory is used again. 0 with vani's error code at *why.
+fn vansh_source_mic(d, old: *VanshSource, why): *VanshSource {
     var fmt = vani_format_get(d);
-    var s: *VanshSource = _vansh_source_new(vani_format_channels(fmt), vani_format_bit_depth(fmt));
-    var m: *VanshLoudness = vansh_loudness_new(vani_format_channels(fmt), vani_format_bit_depth(fmt));
-    var room = alloc(VANSH_LISTEN_ROOM * vansh_mic_frame(d));
+    var channels = vani_format_channels(fmt);
+    var bits = vani_format_bit_depth(fmt);
+    var s: *VanshSource = old;
     store64(why, VANI_ERR_READ);
-    if (s == 0 || m == 0 || room == 0) { return 0; }
-    s.pcm = room;
+    if (old == 0 || old.channels != channels || old.bits != bits) {
+        s = _vansh_source_new(channels, bits);
+        if (s == 0) { return 0; }
+        s.pcm = alloc(VANSH_LISTEN_ROOM * vansh_mic_frame(d));
+    }
+    var m: *VanshLoudness = vansh_loudness_new(channels, bits);
+    if (m == 0 || s.pcm == 0) { return 0; }
+    var room = s.pcm;
+    s.mic = 0;
+    s.why = 0;
     s.frames = VANSH_LISTEN_ROOM;
+    _vansh_source_rewind(s);
+    vansh_gate_forget(s.gate);
     var code = vansh_mic_read(d, room, VANSH_LEVEL_SKIP);
     if (code == 0) { code = vansh_mic_read(d, room, VANSH_LISTEN_ROOM); }
     store64(why, code);

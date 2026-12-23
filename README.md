@@ -56,7 +56,8 @@ time, and `/dev/snd` belongs to the desktop session and the `audio` group: anoth
 Keep quiet for the first second after the lesson, while it learns what the room sounds like. Then whistle or hum, and
 pause: vansh answers when the sound is over. It does not listen while it speaks. If it hears nothing, `--meter` shows
 whether your voice moves the level at all, and `--meter --boost` turns the microphone's own amplifier up and leaves it
-up. `--listen` keeps no sound: a sound is in memory until it is answered, and `--wav` is refused.
+up. A USB microphone can be unplugged while vansh listens: put it back into the same socket, and it goes on. `--listen`
+keeps no sound: a sound is in memory until it is answered, and `--wav` is refused.
 
 ## How it works
 
@@ -86,3 +87,8 @@ cyrius bench tests/vansh.bcyr            # docs/benchmarks.md has the numbers
 ## License
 
 GPL-3.0-only
+
+vansh holds shabdakosh's English word list, which comes from the
+[CMU Pronouncing Dictionary](https://github.com/cmusphinx/cmudict), Copyright (C) 1993-2015
+Carnegie Mellon University. Its licence asks a program's documentation to carry the notice: it is in
+[LICENSE-CMUDICT](LICENSE-CMUDICT), and has to stay with every copy of the program.

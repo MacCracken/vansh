@@ -70,7 +70,7 @@ jobs:
           NAME="${{ github.event.repository.name }}"
           git archive --format=tar.gz --prefix="$NAME-$TAG/" -o "$NAME-$TAG.tar.gz" HEAD
           cp build/"$NAME" "$NAME-$TAG-x86_64-linux"
-          sha256sum "$NAME-$TAG.tar.gz" "$NAME-$TAG-x86_64-linux" > SHA256SUMS
+          sha256sum "$NAME-$TAG.tar.gz" "$NAME-$TAG-x86_64-linux" LICENSE-CMUDICT > SHA256SUMS
 
       - name: Create release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2 (pinned — the release-integrity hardening item)
@@ -80,4 +80,5 @@ jobs:
           files: |
             ${{ github.event.repository.name }}-${{ github.ref_name }}.tar.gz
             SHA256SUMS
+            LICENSE-CMUDICT
             ${{ github.event.repository.name }}-${{ github.ref_name }}-x86_64-linux

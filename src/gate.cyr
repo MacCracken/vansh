@@ -70,16 +70,30 @@ fn vansh_gate_reset(g: *VanshGate): i64 {
     return 0;
 }
 
+# Forget the room too, as a gate that has not heard one yet.
+fn vansh_gate_forget(g: *VanshGate): i64 {
+    g.heard = 0;
+    g.over = 0;
+    g.gone = 0;
+    g.from = 0;
+    g.len = 0;
+    g.ago = 0;
+    memset(g.room, 0, VANSH_BINS * 8);
+    memset(g.old, 0, VANSH_BINS * 8);
+    memset(g.window, 0, VANSH_WINDOW * 8);
+    memset(g.power, 0, VANSH_BINS * 8);
+    memset(g.past, 0, VANSH_BINS * 8);
+    vansh_gate_reset(g);
+    return 0;
+}
+
 # A gate that has not heard the room yet, or 0 without memory.
 fn vansh_gate_new(): *VanshGate {
     var g: *VanshGate = _vansh_gate_alloc();
     if (g == 0) { return 0; }
     _vansh_features_init();
     g.room = t_alloc(VANSH_BINS);
-    g.heard = 0;
     g.old = t_alloc(VANSH_BINS);
-    g.over = 0;
-    g.gone = 0;
     g.window = t_alloc(VANSH_WINDOW);
     g.power = t_alloc(VANSH_BINS);
     g.past = t_alloc(VANSH_BINS);
@@ -88,10 +102,7 @@ fn vansh_gate_new(): *VanshGate {
     g.above = t_alloc(5);
     g.clip = t_alloc(VANSH_CLIP_MOST);
     g.levels = t_alloc(VANSH_GATE_STEPS);
-    g.from = 0;
-    g.len = 0;
-    g.ago = 0;
-    vansh_gate_reset(g);
+    vansh_gate_forget(g);
     return g;
 }
 

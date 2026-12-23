@@ -4,6 +4,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- `--listen` survives an unplugged microphone. It says so, looks for that same microphone once a second, and goes on
+  when it is back, under whatever card number Linux gives it then. It learns the room afresh. A USB headset's speaker
+  comes back with its microphone. A microphone that is there and does not work is opened again up to ten times before
+  vansh gives up. Tested on pretend cards only.
+
+### Fixed
+- `--inputs` shows a USB microphone's gain and whether it is muted, and `--unmute` turns its recording on. A USB card
+  calls them "Mic Capture Volume" and "Mic Capture Switch", and vansh asked only for the plain names. A card with
+  several such pairs does not say which one is recorded, and still shows neither.
+- **The CMU Pronouncing Dictionary's copyright notice** (`LICENSE-CMUDICT`, named in the README). The program holds
+  shabdakosh's word list, which comes from that dictionary, and its licence asks a program's documentation to carry
+  the notice. No release so far did; from the next one on it is published beside the program.
+
 ## [0.2.0] - 2026-12-22
 
 vansh listens. It hears people through a microphone, and has learned to say nothing to what it does not know.

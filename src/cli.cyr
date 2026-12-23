@@ -8,6 +8,18 @@ enum VanshExam {
     VANSH_EXAM_PASS  = 140;     # and how many it must be right about to be used; many are drowned in hiss
 }
 
+# Why _vansh_converse stopped, beside -1 for what it has already reported. vani's code is in the source's `why`.
+enum VanshStop {
+    VANSH_STOP_MIC     = -2;    # the microphone gives no more
+    VANSH_STOP_SPEAKER = -3;    # the speaker takes no more
+}
+
+enum VanshUnplugged {
+    VANSH_LOOK  = 1000;         # milliseconds between two looks for a microphone that stopped
+    VANSH_TRIES = 10;           # times one that is there is opened again before vansh gives up
+    VANSH_WELL  = 480000;       # frames it has to give to get all of them back: 10 s
+}
+
 # The registered flags, by cmdit index.
 struct VanshOptions {
     sound: i64;
@@ -332,15 +344,22 @@ fn _vansh_turn_failed(r, why): i64 {
     return 1;
 }
 
+# Say why a conversation stopped, if that was not said yet. Returns -1.
+fn _vansh_stopped(stop, why): i64 {
+    if (stop == VANSH_STOP_MIC) { _vansh_listen_error(why); }
+    if (stop == VANSH_STOP_SPEAKER) { _vansh_speaker_error(why); }
+    return 0 - 1;
+}
+
 # Answer each sound in `source` until it ends, playing the replies unless speaker is 0. What a microphone heard is not
-# kept, or the tape would grow for ever. Returns how many sounds were answered, or -1 when listening or speaking failed
-# (already reported).
+# kept, or the tape would grow for ever. Returns how many sounds were answered, or VANSH_STOP_* when listening or
+# playing failed, or -1 when something else did (already reported).
 fn _vansh_converse(e: *VanshEar, source: *VanshSource, tape: *VanshTape, speaker): i64 {
     var answered = 0;
     while (1 == 1) {
         var got = vansh_listen(source);
         if (got == VANSH_LISTEN_END) { return answered; }
-        if (got == VANSH_LISTEN_ERROR) { return _vansh_listen_error(source.why); }
+        if (got == VANSH_LISTEN_ERROR) { return VANSH_STOP_MIC; }
         var g: *VanshGate = source.gate;
         var turn = VanshTurn { 0, 0.0, 0, 0, 0, 0, 0 };
         var r = vansh_turn(e, vansh_gate_clip(g), g.len, source.room, tape, &turn);
@@ -355,9 +374,10 @@ fn _vansh_converse(e: *VanshEar, source: *VanshSource, tape: *VanshTape, speaker
                     code = vansh_speaker_play(speaker, vansh_tape_at(tape, turn.said), tape.frames - turn.said);
                 }
                 if (code == 0) { code = vansh_speaker_finish(speaker); }
-                if (code != 0) { _vansh_speaker_error(code); return 0 - 1; }
-                code = vansh_listen_again(source);
-                if (code != 0) { return _vansh_listen_error(code); }
+                source.why = code;
+                if (code != 0) { return VANSH_STOP_SPEAKER; }
+                source.why = vansh_listen_again(source);
+                if (source.why != 0) { return VANSH_STOP_MIC; }
             }
         }
         if (source.mic != 0) { tape.frames = 0; }
@@ -419,18 +439,81 @@ fn _vansh_live_input(inputs): *VanshInput {
     return best;
 }
 
-# Open the microphone `input`, or 0 after saying what is wrong. Its handle is left at *mic to be closed.
-fn _vansh_source_live(input: *VanshInput, mic): *VanshSource {
-    var why = 0;
-    var d = vansh_mic_open(input.card, input.device, &why);
-    if (d == 0) { _vansh_listen_error(why); return 0; }
+# Open the microphone `input`, or 0 with vani's error code at *why. Its handle is left at *mic to be closed. `old` is
+# what this returned the last time, or 0.
+fn _vansh_source_live(input: *VanshInput, old: *VanshSource, mic, why): *VanshSource {
+    var d = vansh_mic_open(input.card, input.device, why);
+    if (d == 0) { return 0; }
     store64(mic, d);
-    var s: *VanshSource = vansh_source_mic(d, &why);
-    if (s == 0) { _vansh_listen_error(why); return 0; }
+    var s: *VanshSource = vansh_source_mic(d, old, why);
+    if (s == 0) { return 0; }
     _vansh_out("Listening on ");
     _vansh_out(input.name);
     _vansh_out(". Whistle up or down, sing a low note and then a high one, or hum. Ctrl-C stops.\n");
     return s;
+}
+
+# Wait until `input` is plugged in again, after asking for it unless that was done.
+fn _vansh_await(input: *VanshInput, told): i64 {
+    if (told == 0) {
+        _vansh_err("vansh: ");
+        _vansh_err(input.name);
+        _vansh_err(" was unplugged. Put it back into the same socket to go on. Ctrl-C stops.\n");
+    }
+    sleep_ms(VANSH_LOOK);
+    while (vansh_input_find(input) == 0) { sleep_ms(VANSH_LOOK); }
+    return 0;
+}
+
+# Hold a conversation through the microphone `input` and the speaker at *speaker, which is `output` (0 plays nothing).
+# When the microphone is unplugged, wait for it to come back, and learn the room afresh. A headset's speaker goes and
+# comes with it. Returns -1 when something else goes wrong (already reported): a live conversation has no other end.
+fn _vansh_live(e: *VanshEar, input: *VanshInput, tape: *VanshTape, output: *VanshOutput, speaker): i64 {
+    var headset = output != 0 && output.card == input.card;
+    var source: *VanshSource = 0;
+    var tries = 0 - 1;                               # left, or -1 before the microphone has opened once
+    var told = 0;                                    # 1 once somebody was asked to put it back
+    while (1 == 1) {
+        var mic = 0;
+        var why = 0;
+        var card = input.card;
+        var stop = VANSH_STOP_MIC;
+        if (headset == 1 && load64(speaker) == 0) {
+            store64(speaker, _vansh_speaker_try(card, output.device, &why));
+            if (load64(speaker) == 0) { stop = VANSH_STOP_SPEAKER; }
+        }
+        if (stop == VANSH_STOP_MIC) {
+            var ready: *VanshSource = _vansh_source_live(input, source, &mic, &why);
+            if (mic != 0 && tries < 0) { tries = VANSH_TRIES; }
+            if (ready != 0) {
+                source = ready;
+                told = 0;
+                tape.frames = 0;
+                stop = _vansh_converse(e, source, tape, load64(speaker));
+                why = source.why;
+                if (source.at >= VANSH_WELL) { tries = VANSH_TRIES; }
+            }
+        }
+        if (mic != 0) { vani_close(mic); }
+        var waits = stop == VANSH_STOP_MIC || (stop == VANSH_STOP_SPEAKER && headset == 1);
+        if (waits == 0 || input.id == 0) { return _vansh_stopped(stop, why); }
+        if (headset == 1 && load64(speaker) != 0) {
+            vansh_speaker_close(load64(speaker));
+            store64(speaker, 0);
+        }
+        # vani gives one of several errors for a microphone that is pulled out, and Linux lists it for a moment more.
+        sleep_ms(VANSH_LOOK);
+        if (vansh_input_find(input) == 0) {
+            _vansh_await(input, told);
+            told = 1;
+            tries = VANSH_TRIES;
+        } else {
+            if (input.card != card) { tries = VANSH_TRIES; }     # it was out for a moment, and has moved
+            if (tries <= 0) { return _vansh_stopped(stop, why); }
+            tries = tries - 1;
+        }
+    }
+    return 0 - 1;
 }
 
 # Read the recording at `path`, or 0 after saying what is wrong with it.
@@ -518,10 +601,10 @@ fn vansh_main(): i64 {
         if (recorded == 0) { return CMDIT_EXIT_RUN; }
     }
     var speaker = 0;
+    var picked = 0;
     if (cmdit_get_bool(h, o.mute) == 0) {
         var card = cmdit_get_int(h, o.card);
         var device = cmdit_get_int(h, o.device);
-        var picked = 0;
         var why = 0;
         speaker = vansh_speaker_open(vansh_outputs(), card, device, &picked, &why);
         if (speaker == 0) { _vansh_speaker_error(why); return CMDIT_EXIT_RUN; }
@@ -535,11 +618,12 @@ fn vansh_main(): i64 {
     var code = CMDIT_EXIT_RUN;
     var whole = 0;                                   # 1 once the conversation got to its end
     if (e != 0 && (live == 1 || file != 0)) {
-        var mic = 0;
-        if (live == 1) { recorded = _vansh_source_live(input, &mic); }
-        var answered = 0 - 1;
-        if (recorded != 0) { answered = _vansh_converse(e, recorded, tape, speaker); }
-        if (mic != 0) { vani_close(mic); }
+        var answered = 0;
+        if (live == 1) { answered = _vansh_live(e, input, tape, picked, &speaker); }
+        else {
+            answered = _vansh_converse(e, recorded, tape, speaker);
+            if (answered < 0) { _vansh_stopped(answered, recorded.why); }
+        }
         if (answered >= 0) {
             whole = 1;
             code = CMDIT_EXIT_OK;

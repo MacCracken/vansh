@@ -38,6 +38,7 @@ enum Room {
 }
 
 var format = 0;                 # both cards': 48 kHz, 2 channels, 16 bits
+var hiss = 0;                   # i16[ROOM_LEN]: an empty room at -60 dB
 var air = 0;                    # i16[ROOM_LEN]: what there is to hear in the room
 var now = 0;                    # the frame it is
 var taken = 0;                  # the microphone's sound is taken up to here
@@ -53,13 +54,57 @@ var played = 0;                 # frames given to the speaker
 var drains = 0;                 # and how often it was waited for
 var memory: i64[64];            # memory in use at the start of each stream
 
+# A microphone that is pulled out comes back `again` times, for `stay` frames each, after `gap` looks for it. After that
+# it stays, and gives an error each time it is read.
+var again = 0;
+var stay = 0;
+var gap = 0;
+var away = 0;                   # looks still to come before it is back
+var out = 0;                    # 1 while it is pulled out
+var dead = 0;                   # 1 when the handle is of before it was pulled out
+var ghost = 0;                  # looks at which it is still listed though it is gone
+var busy = 0;                   # times it does not open: another program has it
+var busy_from = 0;              # the first card number at which that is so
+var card = 3;                   # the number it has now; each time it comes back it has another
+var held = 0;                   # handles open
+var slept = 0;                  # seconds waited
+var told = 0;                   # times somebody was told to put it back
+var stops_with = 0;             # the error it stops with: a real one that is pulled out has given each of these
+var moves = 1;                  # 1 when it comes back under another number
+var longer = 0;                 # it stays for 12 s once, when it has to come back this many times more
+var opens = 0;                  # times it was opened
+var used = 0;                   # memory in use the last time it was
+var grew = 0;                   # and how much more that was than the time before
+var id = 0;                     # its name for yukti
+var headset = 0;                # 1 when the speaker is on the same card
+var speaker_dead = 0;           # and 1 when its handle is of before that was pulled out
+var cut = 0;                    # the sound at which it is pulled out while it plays, counted from 1
+var speakers = 0;               # speakers open
+var speaker_on = 0;             # the card the last one was opened on
+var plays_fail = 0;             # times the speaker does not take a sound
+var sulks = 0;                  # times it stops right after it is opened
+
+fn _pull_out(): i64 {
+    out = 1;
+    dead = 1;
+    speaker_dead = headset;
+    away = gap;
+    again = again - 1;
+    return vani_err_result(stops_with);
+}
+
 fn vani_format_get(d): i64 { return format; }
 
 # Two channels, the second silent.
 fn vani_record(d, pcm, frames): i64 {
+    if (dead == 1) { return vani_err_result(VANI_ERR_DISCONNECTED); }
     if (stopped == 1 || d != MIC) { return vani_err_result(VANI_ERR_READ); }
+    if (sulks > 0) { sulks = sulks - 1; return vani_err_result(VANI_ERR_DISCONNECTED); }
     if (frames > 1000) { frames = 1000; }            # a card gives what it has
-    if (taken + frames > ends) { return vani_err_result(VANI_ERR_DISCONNECTED); }
+    if (taken + frames > ends) {
+        if (again > 0) { return _pull_out(); }
+        return vani_err_result(stops_with);
+    }
     var i = 0;
     while (i < frames) {
         store16(pcm + i * 4, load16(air + (taken + i) * 2));
@@ -79,11 +124,14 @@ fn vani_drop(d): i64 {
 
 fn vani_prepare(d): i64 {
     if (d == SPEAKER) {
+        if (headset == 1 && now > ends && again > 0) { _pull_out(); }
+        if (speaker_dead == 1) { return vani_err_result(VANI_ERR_PREPARE); }
         if (starts < 64) { memory[starts] = alloc_used(); }
         starts = starts + 1;
         return vani_ok(d);
     }
     if (fail_again == 1) { return vani_err_result(VANI_ERR_PREPARE); }
+    if (now > ends && again > 0) { _pull_out(); return vani_err_result(VANI_ERR_PREPARE); }
     stopped = 0;
     taken = now;
     began = now;
@@ -91,6 +139,9 @@ fn vani_prepare(d): i64 {
 }
 
 fn vani_play(d, pcm, frames): i64 {
+    if (cut > 0) { cut = cut - 1; if (cut == 0) { _pull_out(); } }
+    if (speaker_dead == 1) { return vani_err_result(VANI_ERR_WRITE); }
+    if (plays_fail > 0) { plays_fail = plays_fail - 1; return vani_err_result(VANI_ERR_WRITE); }
     played = played + frames;
     var i = 0;
     while (i < frames && now < ROOM_LEN) {
@@ -102,6 +153,59 @@ fn vani_play(d, pcm, frames): i64 {
 }
 
 fn vani_drain(d): i64 { drains = drains + 1; return vani_ok(d); }
+
+fn vani_open_capture(on, device): i64 {
+    if (out == 1 || on != card) { return vani_err_result(VANI_ERR_DEVICE_OPEN); }
+    if (busy > 0 && on >= busy_from) { busy = busy - 1; return vani_err_result(VANI_ERR_DEVICE_BUSY); }
+    dead = 0;
+    held = held + 1;
+    opens = opens + 1;
+    grew = alloc_used() - used;
+    used = alloc_used();
+    return vani_ok(MIC);
+}
+fn vani_open_playback(on, device): i64 {
+    if (out == 1 || on != card) { return vani_err_result(VANI_ERR_DEVICE_OPEN); }
+    speaker_dead = 0;
+    speaker_on = on;
+    speakers = speakers + 1;
+    return vani_ok(SPEAKER);
+}
+fn vani_configure_casual(d, fmt): i64 { return vani_ok(d); }
+fn vani_configure_buffered(d, fmt, period, frames): i64 {
+    if (vani_format_alsa(fmt) != SND_PCM_FORMAT_S16_LE) { return vani_err_result(VANI_ERR_HW_PARAMS); }
+    return vani_ok(d);
+}
+fn vani_configure(d, fmt): i64 { return vani_err_result(VANI_ERR_HW_PARAMS); }
+fn vani_close(d): i64 {
+    if (d == SPEAKER) { speakers = speakers - 1; } else { held = held - 1; }
+    return 0;
+}
+
+fn yukti_audio_devices_for_direction(direction): i64 {
+    var found = vec_new();
+    if (out == 1 && ghost > 0) { ghost = ghost - 1; }
+    elif (out == 1 && away > 0) { away = away - 1; return found; }
+    elif (out == 1) {
+        out = 0;
+        card = card + moves;
+        ends = now + (if (longer > 0 && again == longer) { 576000 } else { stay });
+    }
+    vec_push(found, _audio_info_new(card, 0, 0, direction, str_from("USB Audio"), 0, id, 0, 0));
+    return found;
+}
+
+# Time passes in the room, and not outside.
+fn sleep_ms(ms): i64 {
+    slept = slept + ms / 1000;
+    now = now + ms * 48;
+    return 0;
+}
+
+fn _vansh_err(s): i64 {
+    if (_vansh_starts(s, " was unplugged.") == 1) { told = told + 1; }
+    return eprint(s, strlen(s));
+}
 
 # Sample i of a whistle.
 fn _whistled(i): i64 {
@@ -122,11 +226,42 @@ fn room_new(seconds): i64 {
     hum = 0;
     played = 0;
     drains = 0;
+    again = 0;
+    gap = 0;
+    away = 0;
+    out = 0;
+    dead = 0;
+    ghost = 0;
+    busy = 0;
+    busy_from = 4;                                   # once it is back
+    card = 3;
+    held = 0;
+    slept = 0;
+    told = 0;
+    sulks = 0;
+    stops_with = VANI_ERR_DISCONNECTED;
+    moves = 1;
+    longer = 0;
+    opens = 0;
+    used = 0;
+    grew = 0;
+    id = str_from("usb:1:2:sn=3");
+    headset = 0;
+    speaker_dead = 0;
+    cut = 0;
+    speakers = 1;
+    plays_fail = 0;
     ends = seconds * 48000;
+    memcpy(air, hiss, ROOM_LEN * 2);
+    return 0;
+}
+
+fn hiss_new(): i64 {
+    hiss = alloc(ROOM_LEN * 2);
     var i = 0;
     while (i < ROOM_LEN) {
         var x: f64 = rng_normal();
-        store16(air + i * 2, f64_to(f64_floor(x * 32.767)) & 0xFFFF);
+        store16(hiss + i * 2, f64_to(f64_floor(x * 32.767)) & 0xFFFF);
         i = i + 1;
     }
     return 0;
@@ -146,16 +281,241 @@ fn whistle(second: f64): i64 {
 # Listen in the room with the ear `e` until the microphone is pulled out. Returns what the conversation did.
 fn converse(e: *VanshEar, tape: *VanshTape): i64 {
     var why = 0;
-    var s: *VanshSource = vansh_source_mic(MIC, &why);
-    if (s == 0) { return 0 - 2; }
+    var s: *VanshSource = vansh_source_mic(MIC, 0, &why);
+    if (s == 0) { return 0 - 9; }
     assert_eq(s.channel, 0, "the channel with the microphone on it is listened to");
     return _vansh_converse(e, s, tape, SPEAKER);
+}
+
+# The same with `input`, from opening it on, until vansh gives up.
+fn live_on(e: *VanshEar, tape: *VanshTape, input: *VanshInput): i64 {
+    var o: *VanshOutput = vansh_output_new(if (headset == 1) { 3 } else { 0 }, 0, "Pretend");
+    var speaker = SPEAKER;
+    var r = _vansh_live(e, input, tape, o, &speaker);
+    assert_eq(held, 0, "every handle is closed");
+    assert_eq(speakers, speaker != 0, "the speaker is open or it is not");
+    return r;
+}
+
+# The same, from finding the microphone on, when it is pulled out and comes back `times` times, a look after the second
+# one, for `seconds` each.
+fn live(e: *VanshEar, tape: *VanshTape, times, seconds): i64 {
+    var input: *VanshInput = vansh_input_at(vansh_inputs(), 0);
+    again = times;
+    stay = seconds * 48000;
+    gap = 2;
+    return live_on(e, tape, input);
+}
+
+# What vansh waits before it gives up on a microphone that is there, in seconds.
+enum Patience { GIVE_UP = 11; }
+
+fn test_unplugged(e: *VanshEar, tape: *VanshTape): i64 {
+    test_group("a microphone that is pulled out and put back");
+    var errors: i64[4];
+    errors[0] = VANI_ERR_DISCONNECTED;
+    errors[1] = VANI_ERR_PREPARE;                    # what vani says when Linux is still taking it down
+    errors[2] = VANI_ERR_OVERRUN;
+    errors[3] = VANI_ERR_READ;
+    var i = 0;
+    while (i < 4) {
+        room_new(8);
+        stops_with = errors[i];
+        whistle(2.0);
+        whistle(16.0);
+        assert_eq(live(e, tape, 1, 12), 0 - 1, vani_err_name(errors[i]));
+        assert_eq(starts, 2, "a whistle before it and one after are answered");
+        assert_eq(told, 1, "one is told once to put it back");
+        assert_eq(slept, 3 + GIVE_UP, "it is looked for once a second");
+        assert_eq(card, 4, "and found under its new number");
+        i = i + 1;
+    }
+
+    room_new(8);
+    whistle(2.0);
+    whistle(16.0);
+    ends = 168000;                                   # 3.5 s, in the middle of the answer
+    assert_eq(live(e, tape, 1, 18), 0 - 1, "pulled out while vansh speaks");
+    assert_eq(starts, 2, "both are answered again");
+    assert_eq(told, 1, "and one is told");
+
+    room_new(8);
+    whistle(2.0);
+    ends = 168000;
+    assert_eq(live(e, tape, 1, 2), 0 - 1, "and nothing said after it");
+    assert_eq(tape.frames, 0, "the sound it was answering is not kept");
+
+    room_new(6);
+    whistle(14.0);
+    whistle(27.0);
+    assert_eq(live(e, tape, 2, 10), 0 - 1, "pulled out twice");
+    assert_eq(told, 2, "one is told twice");
+    assert_eq(starts, 2, "and it listens each time");
+    assert_eq(card, 5, "on another number each time");
+
+    room_new(8);
+    whistle(24.0);
+    ghost = 3;
+    busy = 5;
+    assert_eq(live(e, tape, 1, 20), 0 - 1, "one that is listed after it is gone, and busy when it is back");
+    assert_eq(starts, 1, "is listened to in the end");
+    assert_eq(told, 1, "with one word about it");
+    assert_eq(busy, 0, "once the other program lets it go");
+
+    room_new(8);
+    whistle(24.0);
+    var loose: *VanshInput = vansh_input_at(vansh_inputs(), 0);
+    again = 4;
+    gap = 1;
+    longer = 1;
+    stay = 14400;                                    # 0.3 s: gone again before it knows the room
+    assert_eq(live_on(e, tape, loose), 0 - 1, "a loose plug");
+    assert_eq(opens, 5 + GIVE_UP - 1, "is opened each time it is back");
+    assert_eq(told, 2, "and one is asked again only after it has worked");
+
+    test_group("a microphone that is back at once");
+    room_new(8);
+    whistle(2.0);
+    whistle(12.0);
+    stops_with = VANI_ERR_PREPARE;
+    moves = 0;
+    var input: *VanshInput = vansh_input_at(vansh_inputs(), 0);
+    again = 1;
+    stay = 480000;
+    assert_eq(live_on(e, tape, input), 0 - 1, "under the same number");
+    assert_eq(starts, 2, "is listened to again");
+    assert_eq(told, 0, "without a word");
+
+    room_new(2);
+    moves = 0;
+    input = vansh_input_at(vansh_inputs(), 0);
+    again = 100;
+    stay = 52800;                                    # 1.1 s: it learns the room and stops
+    assert_eq(live_on(e, tape, input), 0 - 1, "one that does not last");
+    assert_eq(opens, GIVE_UP, "is given up in the end");
+    assert(grew < 4096, "and each time takes next to no memory");
+
+    room_new(2);
+    moves = 0;
+    input = vansh_input_at(vansh_inputs(), 0);
+    again = 100;
+    longer = 93;
+    stay = 52800;
+    assert_eq(live_on(e, tape, input), 0 - 1, "one that lasts for a while in between");
+    assert_eq(opens, 8 + GIVE_UP - 1, "gets all its tries back");
+
+    test_group("a microphone that was out before it was opened");
+    room_new(8);
+    input = vansh_input_at(vansh_inputs(), 0);
+    out = 1;
+    away = 2;
+    stay = 480000;
+    whistle(6.0);
+    assert_eq(live_on(e, tape, input), 0 - 1, "pulled out during the lesson");
+    assert_eq(starts, 1, "it is waited for all the same");
+    assert_eq(told, 1, "and one is told");
+    room_new(8);
+    input = vansh_input_at(vansh_inputs(), 0);
+    out = 1;
+    stay = 480000;
+    whistle(6.0);
+    assert_eq(live_on(e, tape, input), 0 - 1, "and back by then, under another number");
+    assert_eq(starts, 1, "it is listened to");
+    assert_eq(told, 0, "without a word");
+
+    room_new(8);
+    whistle(6.0);
+    sulks = 3;
+    assert_eq(live(e, tape, 0, 0), 0 - 1, "one that stops three times while it learns the room");
+    assert_eq(starts, 1, "is tried until it does not");
+    assert_eq(told, 0, "without a word: it is there");
+
+    test_group("a microphone that is not to be had");
+    room_new(8);
+    input = vansh_input_at(vansh_inputs(), 0);
+    busy = 100;
+    busy_from = 0;
+    assert_eq(live_on(e, tape, input), 0 - 1, "one that another program has from the start");
+    assert_eq(busy, 99, "is tried once");
+    assert_eq(slept, 1, "after a look whether it is there");
+    room_new(4);
+    input = vansh_input_at(vansh_inputs(), 0);
+    out = 1;
+    away = 1;
+    busy = 100;
+    assert_eq(live_on(e, tape, input), 0 - 1, "one that another program has when it is back");
+    assert_eq(busy, 100 - GIVE_UP, "is tried eleven times");
+    assert_eq(slept, 2 + GIVE_UP, "a second apart");
+    room_new(4);
+    id = 0;
+    assert_eq(live(e, tape, 1, 10), 0 - 1, "one that cannot be told from another");
+    assert_eq(opens, 1, "is not looked for");
+    assert_eq(told, 0, "nor is one asked for it");
+
+    test_group("a headset, whose speaker goes with it");
+    room_new(8);
+    headset = 1;
+    whistle(2.0);
+    whistle(16.0);
+    assert_eq(live(e, tape, 1, 12), 0 - 1, "pulled out while it listens");
+    assert_eq(starts, 2, "both whistles are answered");
+    assert_eq(speaker_on, 4, "the second on its new number");
+    room_new(8);
+    headset = 1;
+    whistle(2.0);
+    whistle(16.0);
+    ends = 120000;                                   # 2.5 s, before the answer starts
+    assert_eq(live(e, tape, 1, 18), 0 - 1, "pulled out before it speaks");
+    assert_eq(told, 1, "one is asked to put it back");
+    assert_eq(starts, 1, "and the next whistle is answered");
+    room_new(8);
+    headset = 1;
+    whistle(2.0);
+    whistle(16.0);
+    cut = 2;                                         # the reply, after its silence
+    assert_eq(live(e, tape, 1, 18), 0 - 1, "pulled out while it speaks");
+    assert_eq(told, 1, "one is asked to put it back");
+    assert_eq(starts, 2, "and the next whistle is answered too");
+    room_new(8);
+    whistle(2.0);
+    plays_fail = 1;
+    assert_eq(live(e, tape, 1, 12), 0 - 1, "a speaker of its own that fails");
+    assert_eq(opens, 1, "ends the conversation");
+    assert_eq(slept, 0, "at once");
+    return 0;
+}
+
+fn test_used_again(): i64 {
+    test_group("listening with memory that was used before");
+    var why = 0;
+    room_new(50);
+    whistle(1.5);
+    var s: *VanshSource = vansh_source_mic(MIC, 0, &why);
+    var g: *VanshGate = s.gate;
+    while (now < 480000) {
+        _vansh_source_piece(s);
+        if (s.count >= VANSH_STEP) { vansh_gate_hear(g, s.low); _vansh_source_step(s); }
+    }
+    var at = now;
+    assert(vansh_source_mic(MIC, s, &why) == s, "the same source is used");
+    var new_from = now;
+    now = at;
+    taken = at;
+    var fresh: *VanshSource = vansh_source_mic(MIC, 0, &why);
+    assert(fresh != s, "or another when there is none");
+    assert_eq(now, new_from, "both hear the same");
+    var other: *VanshGate = fresh.gate;
+    assert_eq(memeq(g.room, other.room, VANSH_BINS * 8), 1, "and learn the same room");
+    assert_eq(g.heard, other.heard, "as well as each other");
+    assert_eq(s.at, fresh.at, "from the same start");
+    return 0;
 }
 
 fn main(): i64 {
     alloc_init();
     rng_seed(8);
     air = alloc(ROOM_LEN * 2);
+    hiss_new();
     format = vani_format_new(48000, 2, 16, SND_PCM_FORMAT_S16_LE);
     # An ear that takes every sound for a hum, its own voice too.
     var e: *VanshEar = vansh_ear_default();
@@ -167,7 +527,7 @@ fn main(): i64 {
     whistle(2.0);
     whistle(12.0);
     whistle(22.0);
-    assert_eq(converse(e, tape), 0 - 1, "it goes on until the microphone is gone");
+    assert_eq(converse(e, tape), VANSH_STOP_MIC, "it goes on until the microphone is gone");
     assert_eq(starts, 3, "three whistles are answered, and its own voice is not");
     assert_eq(tape.frames, 0, "nothing of it is kept");
     assert(lost > 0, "what was recorded while it spoke is thrown away");
@@ -181,32 +541,34 @@ fn main(): i64 {
     hum = 1;
     whistle(1.0);
     whistle(12.0);
-    assert_eq(converse(e, tape), 0 - 1, "a microphone that starts with a noise of its own");
+    assert_eq(converse(e, tape), VANSH_STOP_MIC, "a microphone that starts with a noise of its own");
     assert_eq(starts, 2, "is not answered for that");
 
     room_new(10);
     whistle(1.0);
-    assert_eq(converse(e, tape), 0 - 1, "a whistle a moment after it began to listen");
+    assert_eq(converse(e, tape), VANSH_STOP_MIC, "a whistle a moment after it began to listen");
     assert_eq(starts, 1, "is answered: it knows the room by then");
 
     test_group("things that go wrong");
     room_new(30);
     whistle(2.0);
     whistle(2.9);
-    assert_eq(converse(e, tape), 0 - 1, "a whistle while it answers another");
+    assert_eq(converse(e, tape), VANSH_STOP_MIC, "a whistle while it answers another");
     assert_eq(starts, 1, "is not heard");
     room_new(20);
-    assert_eq(converse(e, tape), 0 - 1, "a quiet room");
+    assert_eq(converse(e, tape), VANSH_STOP_MIC, "a quiet room");
     assert_eq(starts, 0, "is not answered");
     room_new(30);
     deaf = 1;
     whistle(2.0);
     whistle(12.0);
     fail_again = 1;
-    assert_eq(converse(e, tape), 0 - 1, "a microphone that cannot be started again");
+    assert_eq(converse(e, tape), VANSH_STOP_MIC, "a microphone that cannot be started again");
     assert_eq(starts, 1, "ends the conversation after the answer");
     room_new(0);
-    assert_eq(converse(e, tape), 0 - 2, "one that is gone at once is not listened to");
+    assert_eq(converse(e, tape), 0 - 9, "one that is gone at once is not listened to");
+    test_unplugged(e, tape);
+    test_used_again();
     return assert_summary();
 }
 
