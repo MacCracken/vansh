@@ -28,50 +28,50 @@ modules = ["dist/tyche.cyr"]
 
 [deps.rosnet]
 git = "https://github.com/MacCracken/rosnet.git"
-tag = "1.4.2"
+tag = "1.5.0"
 modules = ["dist/rosnet.cyr"]
 
 [deps.hisab]
 git = "https://github.com/MacCracken/hisab.git"
-tag = "3.6.0"
+tag = "3.6.1"
 modules = ["dist/hisab.cyr"]
 
 # The voice: shabda turns text into phonemes and svara renders them. shabda's manifest marks shabdakosh, its
 # dictionary, optional, so a consumer declares it.
 [deps.goonj]
 git = "https://github.com/MacCracken/goonj.git"
-tag = "2.3.2"
+tag = "2.4.0"
 modules = ["dist/goonj.cyr"]
 
 [deps.naad]
 git = "https://github.com/MacCracken/naad.git"
-tag = "2.3.5"
+tag = "2.3.6"
 modules = ["dist/naad.cyr"]
 
 [deps.svara]
 git = "https://github.com/MacCracken/svara.git"
-tag = "3.14.0"
+tag = "3.15.0"
 modules = ["dist/svara.cyr"]
 
 [deps.varna]
 git = "https://github.com/MacCracken/varna.git"
-tag = "2.6.0"
+tag = "2.7.0"
 modules = ["dist/varna.cyr"]
 
 [deps.shabdakosh]
 git = "https://github.com/MacCracken/shabdakosh.git"
-tag = "3.2.0"
+tag = "3.4.0"
 modules = ["dist/shabdakosh.cyr"]
 
 [deps.shabda]
 git = "https://github.com/MacCracken/shabda.git"
-tag = "3.2.0"
+tag = "3.4.0"
 modules = ["dist/shabda.cyr"]
 
 # The command line.
 [deps.cmdit]
 git = "https://github.com/MacCracken/cmdit.git"
-tag = "1.5.1"
+tag = "1.5.3"
 modules = ["dist/cmdit.cyr"]
 
 [test]

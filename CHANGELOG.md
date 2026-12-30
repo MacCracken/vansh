@@ -4,7 +4,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
+A USB microphone works, and vansh knows more than twice as many words to speak.
+
+### Changed
+- **shabdakosh and shabda 3.4.0** (3.2.0): 22,985 words, 10,617 before. vansh's own replies sound as they did, to the sample.
+  The words are for the answers to come. The program grows from 1.04 to 1.44 MB.
+- **The other libraries move with them:** svara 3.15.0, varna 2.7.0, goonj 2.4.0, naad 2.3.6, hisab 3.6.1, rosnet 1.5.0 and
+  cmdit 1.5.3. The loop's own check is right about 177 of 200 new sounds, 176 before, with the same seed. The lesson took
+  4.6 seconds where it took 6.1, in one run of each.
+
 ### Added
+- `--listen` with a USB microphone: the maintainer tried one on 2026-12-30, and it worked without issue.
 - `--listen` survives an unplugged microphone. It says so, looks for that same microphone once a second, and goes on
   when it is back, under whatever card number Linux gives it then. It learns the room afresh. A USB headset's speaker
   comes back with its microphone. A microphone that is there and does not work is opened again up to ten times before

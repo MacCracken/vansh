@@ -2,7 +2,7 @@
 
 > Refreshed every release. Durable rules are in `CLAUDE.md`.
 
-**0.2.0** (2026-12-22). Cyrius pin and library tags: `cyrius.cyml`.
+**0.3.0** (2026-12-30). Cyrius pin and library tags: `cyrius.cyml`.
 
 ## Works
 
@@ -14,6 +14,8 @@
   tried it before and after the ear learned "none of these", and called the new one much better; nobody counted. Of
   eight clear whistles in a recording of the same person, it names five to seven, over six seeds, and none wrongly. The
   practice sounds were shaped with that recording in view, so it is not a fair test.
+- `--listen` with a USB microphone: the maintainer's last test was with one, and it worked without issue (told on
+  2026-12-30; nobody counted).
 - The test suites on x86_64, with bounds checks on, and on aarch64 under qemu.
 
 ## Weak
@@ -24,7 +26,8 @@
 
 ## Not verified
 
-- USB microphones, and any other than that headset.
+- A USB microphone unplugged while vansh listens, on a real one; and whether a hum passes through it. The maintainer's
+  report named neither.
 - Playback on any other kind of output: analog, USB. `tests/speaker.tcyr` has the choice and the calls to vani, on
   pretend cards.
 - The agnos kernel itself, and its sound output.

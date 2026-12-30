@@ -24,6 +24,10 @@ A USB microphone is a sound card of its own. The first one tried is a CMTECK (20
 and nothing else, which vansh already took. Its switch and gain are found by their USB names, and an unplugged
 microphone is waited for. Both are written and tested on pretend cards; no real plug has been pulled yet.
 
+**A USB microphone works** (the maintainer, 2026-12-30: the last test was with one, without issue). Of the check below,
+the hum (step 4) and the pulled plug (step 5) were not reported and stay open; the rest is for the next microphone. What
+comes next is the test of the ear, item 2.
+
 **The maintainer's check.** Build vansh (above), and run it from a desktop session at the machine: another login may not
 open the sound devices.
 
