@@ -4,6 +4,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-30
+
+### Changed
+- **shabda 3.6.0 and shabdakosh 3.5.0:** vansh no longer loads the dictionary when it starts, and takes 14 MB less memory. Its
+  replies are the same, to the sample. The program grows from 1.44 to 1.56 MB.
+
 ## [0.3.0] - 2026-12-30
 
 A USB microphone works, and vansh knows more than twice as many words to speak.

@@ -1,7 +1,7 @@
 # cli.cyr — the command line and what it prints.
 
 # The release this source is; the test suite holds it to the VERSION file.
-fn vansh_version(): i64 { return "0.3.0"; }
+fn vansh_version(): i64 { return "0.3.1"; }
 
 enum VanshExam {
     VANSH_EXAM_CLIPS = 200;     # new clips the ear is tried on after its lesson

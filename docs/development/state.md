@@ -2,7 +2,7 @@
 
 > Refreshed every release. Durable rules are in `CLAUDE.md`.
 
-**0.3.0** (2026-12-30). Cyrius pin and library tags: `cyrius.cyml`.
+**0.3.1** (2026-12-30). Cyrius pin and library tags: `cyrius.cyml`.
 
 ## Works
 
@@ -37,10 +37,5 @@
 
 - rosnet's convolutions take about five times as long as `src/conv.cyr` on a batch of 32 small pictures. That code
   belongs there.
-- hisab's `num_fft` works out its factors anew at each call. It has a form with a table, private to it; with that,
-  making the lesson's pictures would take less of the 7 s.
-- shabda says "heard" as "heerd": the word is not in shabdakosh's dictionary and the spelling rules guess it wrong. The
-  replies avoid it, and `tests/voice.tcyr` checks how each is pronounced.
 - vani reaches a card's mixer switches by name only, so vansh cannot see the switch of an HDMI output after the first
   (vani's roadmap has it), nor whether an analog socket has a plug in it.
-- The build warns `duplicate fn 'f64_is_finite'`: rosnet and the stdlib's `lib/math.cyr` both define it, and they agree.
